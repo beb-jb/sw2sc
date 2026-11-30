@@ -11,7 +11,6 @@ from .features import Feature, Sketch, TOL
 from .planes import _face_plane, _plane_from_ref, _plane_refs, _sketch_plane
 from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops,
                         revolve_axes, revolve_axis_options, select_sketch_loops, with_centres)
-from .solidevidence import _cut_sheet, _tagged_faces
 
 
 # --- SolidCraft features ------------------------------------------------------------------------
