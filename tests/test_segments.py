@@ -7,7 +7,7 @@ synthetic segment records and drive `_read_segments` both ways, so they need no 
 import struct
 import unittest
 
-from sw2sc import features
+from sw2sc import features, sketchread
 from sw2sc.features import Sketch
 
 
@@ -26,11 +26,11 @@ class OldFileNumbering(unittest.TestCase):
         self.order = [10, 20, 30, 40, 50]          # the entity point-record order (positions 0..4)
         pts = {10: (0.0, 0.0), 20: (10.0, 0.0), 30: (5.0, 8.0), 40: (5.0, 0.0), 50: (5.0, 8.0)}
         self.coords = pts
-        self._orig = features._entities
-        features._entities = lambda b, s, e: [("P", pid, *pts[pid], True) for pid in self.order]
+        self._orig = sketchread._entities
+        sketchread._entities = lambda b, s, e: [("P", pid, *pts[pid], True) for pid in self.order]
 
     def tearDown(self):
-        features._entities = self._orig
+        sketchread._entities = self._orig
 
     def _sketch(self):
         sk = Sketch("Sketch1", 0, 0)
