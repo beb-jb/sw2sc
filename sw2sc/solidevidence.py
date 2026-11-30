@@ -6,7 +6,8 @@ from __future__ import annotations
 import math
 import re
 
-from .features import _loops, _name, TOL
+from .features import _name, TOL
+from .sketchread import _loops
 
 
 def _absorb_surface_inputs(feats: list) -> list:

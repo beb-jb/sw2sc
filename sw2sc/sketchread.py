@@ -2073,3 +2073,139 @@ def _recover_radius_dimensions(b: bytes, tags: dict, sk: Sketch, kw: str, shown:
                 sk.dims[index] = recovered
 
 
+# --- sketch geometry (shared with the design writer) -----------------------------------------
+def _arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
+    """(start, end) so that the arc runs anticlockwise from start to end as drawn."""
+    P = sk.points
+    key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))
+    cx, cy = P[ctr]
+    for e, other_end in ((a, c), (c, a)):
+        for l1, l2 in sk.lines:
+            if key(e) not in (key(l1), key(l2)):
+                continue
+            o = l2 if key(e) == key(l1) else l1
+            dx, dy = P[e][0] - P[o][0], P[e][1] - P[o][1]          # the line arriving at e
+            rx, ry = P[e][0] - cx, P[e][1] - cy
+            L = math.hypot(dx, dy) * math.hypot(rx, ry)
+            if L == 0 or abs(dx * rx + dy * ry) > 1e-6 * L:
+                continue                                         # not a smooth joint
+            ccw_leaves = -ry * dx + rx * dy > 0                  # anticlockwise from e carries on
+            return (e, other_end) if ccw_leaves else (other_end, e)
+    (ax, ay), (bx, by) = P[a], P[c]
+    sweep = (math.atan2(by - cy, bx - cx) - math.atan2(ay - cy, ax - cx)) % (2 * math.pi)
+    return (c, a) if sweep > math.pi + 1e-12 else (a, c)
+
+
+def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
+    """Closed loops of the sketch's curves: (curve ids as sketch_feature names them, a polygon
+    through the loop for nesting tests)."""
+    P = sk.points
+    edges = []  # (curve id, a, b, sample points)
+    for n, (a, c) in enumerate(sk.lines):
+        if n not in sk.construction:      # construction lines bound no profile
+            edges.append((f"l{n + 1}", a, c, [P[a], P[c]]))
+    for n, (a, c, ctr) in enumerate(sk.arcs):
+        if n in sk.construction_arcs:     # construction arcs bound no profile, as construction lines
+            continue
+        cx, cy = P[ctr]
+        r = math.hypot(P[a][0] - cx, P[a][1] - cy)
+        a2, c2 = _arc_ends(sk, a, c, ctr)      # anticlockwise from start to end, as the design writes it
+        t0 = math.atan2(P[a2][1] - cy, P[a2][0] - cx); t1 = math.atan2(P[c2][1] - cy, P[c2][0] - cx)
+        if t1 <= t0:
+            t1 += 2 * math.pi
+        # the whole arc, not its chord: whether a loop lies inside another is decided by these
+        # points, and an arc bulging outward can put a hole outside its outline's chord
+        # (Boom's fourth pin hole, inside a 2.275 mm round end, read as an island)
+        k = max(2, int(math.ceil((t1 - t0) / (math.pi / 8))))
+        poly = [(cx + r * math.cos(t0 + (t1 - t0) * i / k), cy + r * math.sin(t0 + (t1 - t0) * i / k))
+                for i in range(k + 1)]
+        edges.append((f"a{n + 1}", a, c, poly))
+    loops = []
+    for n, (ctr, r) in enumerate(sk.circles):
+        if n in sk.construction_circles:  # construction circles bound no profile either
+            continue
+        cx, cy = P[ctr]
+        loops.append(([f"c{n + 1}"], [(cx + r * math.cos(2 * math.pi * k / 16), cy + r * math.sin(2 * math.pi * k / 16)) for k in range(16)]))
+    # join points at the same place (a junction can be two point records)
+    key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))
+    at = {}
+    for e in edges:
+        at.setdefault(key(e[1]), []).append(e); at.setdefault(key(e[2]), []).append(e)
+    used = set()
+    for e in edges:
+        if e[0] in used:
+            continue
+        ids, poly, cur, here = [e[0]], list(e[3]), e, key(e[2])
+        used.add(e[0])
+        start = key(e[1])
+        ok = False
+        for _ in range(len(edges)):
+            if here == start:
+                ok = True
+                break
+            nxt = [x for x in at.get(here, []) if x[0] not in used]
+            if len(nxt) != 1:
+                break
+            x = nxt[0]; used.add(x[0]); ids.append(x[0])
+            fwd = key(x[1]) == here
+            poly += x[3] if fwd else x[3][::-1]
+            here = key(x[2]) if fwd else key(x[1])
+        if ok:
+            loops.append((ids, poly))
+    return loops
+
+
+def _inside(pt, poly) -> bool:
+    x, y = pt
+    c = False
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-30) + x1:
+            c = not c
+    return c
+
+
+def revolve_axes(sk: Sketch) -> list[str]:
+    """Lines a revolve can turn about: the sketch's lines on no closed loop (a centreline)."""
+    in_loops = {c for ids, _ in _loops(sk) for c in ids}
+    free = [n for n in range(len(sk.lines)) if f"l{n + 1}" not in in_loops]
+    return [f"l{n + 1}" for n in sorted(free, key=lambda n: n not in sk.construction)]  # centrelines first
+
+
+def revolve_axis_options(sk: Sketch) -> list[dict]:
+    """What a revolve may turn about, most likely first: a line on no loop (a centreline), the
+    sketch's own x and y axes (an axis through the origin, often drawn as nothing), then a line
+    of the profile itself (the profile sitting on its axis)."""
+    free = revolve_axes(sk)
+    in_loops = {c for ids, _ in _loops(sk) for c in ids if c.startswith("l")}
+    return ([{"type": "sketch_line", "curve": c} for c in free] +
+            [{"type": "sketch_axis", "axis": "x"}, {"type": "sketch_axis", "axis": "y"}] +
+            [{"type": "sketch_line", "curve": c} for c in sorted(in_loops)])
+
+
+def profile_loops(sk: Sketch, skip=frozenset()) -> list[list[str]]:
+    """The loops to extrude: those nested inside an even number of others (outlines and islands);
+    the loops inside them are holes, as SolidWorks extrudes a sketch. Loops using a curve in
+    `skip` are left out before the nesting is worked out."""
+    loops = [lp for lp in _loops(sk) if not skip.intersection(lp[0])]
+    out = []
+    for ids, poly in loops:
+        # test a point just inside the loop next to one of its edges: a corner can lie on another
+        # loop's edge, and the loop's middle can lie in a hole of its own
+        probe = poly[0]
+        for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+            L = math.hypot(x2 - x1, y2 - y1)
+            if L < 1e-9:
+                continue
+            mx, my, nx, ny = (x1 + x2) / 2, (y1 + y2) / 2, -(y2 - y1) / L, (x2 - x1) / L
+            for sgn in (1, -1):
+                q = (mx + sgn * nx * 1e-6, my + sgn * ny * 1e-6)
+                if _inside(q, poly):
+                    probe = q
+                    break
+            else:
+                continue
+            break
+        depth = sum(1 for ids2, poly2 in loops if ids2 is not ids and _inside(probe, poly2))
+        if depth % 2 == 0:
+            out.append(ids)
+    return out
