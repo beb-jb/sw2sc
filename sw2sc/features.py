@@ -2540,9 +2540,10 @@ def read(sw) -> list[Feature] | None:
             if not (f.draft_deg if draft else f.move_mm):
                 f.kind, f.reason = "tbd", ("draft's angle" if draft else "move face's distance") + " not read"
         elif r.cls in ("moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c",
-                       "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c"):
-            # no solid: a cosmetic thread is an annotation, an axis or point reference geometry.
-            # Kept in the tree (TBD), not written, and doesn't stop the part rebuilding
+                       "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"):
+            # no solid: a cosmetic thread is an annotation, an axis, plane or point reference
+            # geometry, an equations folder. Kept in the tree (TBD), not written, and doesn't
+            # stop the part rebuilding
             f = Feature("absorbed", nm, r.offset, r.cls,
                         reason=f"{r.cls}: reference geometry or annotation, no solid; not converted yet")
         elif r.cls == "moCombineBodies_c":

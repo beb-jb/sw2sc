@@ -899,7 +899,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "shell's thickness not read".into();
             }
-        } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c"].contains(&cls) {
+        } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"].contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
             f.reason = format!("{cls}: reference geometry or annotation, no solid; not converted yet");
         } else if cls == "moCombineBodies_c" {
