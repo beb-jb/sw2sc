@@ -6,31 +6,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
-- Hole Wizard holes placed by a 3D sketch on a face that isn't a plane (drilled into a cylinder's
-  side or another curved face) now convert instead of staying TBD. The 3D sketch's points are kept,
-  and each point is matched to the hole's own cylinder in the part's saved solid — the axis line
-  through the point and the cylinder's radius the hole's — and oriented into the material by the
-  wall face's trimmed extent (its intersection-curve charts and circle centres). Points that drill
-  no hole in the solid (construction points) are left out; the solid's own count decides in the
-  rebuild. The design writes one SolidCraft hole per placement point (`position` + `direction`,
-  shared parameters). Every Hole Wizard feature across the five sample sets now converts — 22 in 14
-  files, up from 18 of 20 — with the dimension censuses, relation retention and Python/Rust parity
-  all unchanged (F-034, working-log 266-267).
-- Boundary surfaces, surface cuts and body deletes (`moNetBlend_c`, `moSurfCut_c`,
-  `moDeleteBody_c`) decode from the file's own records. A surface cut's cutting surface survives
-  in the saved solid as the faces tagged with the cut's feature id; each becomes a one-face sheet
-  whose B-spline surface is grown past its boundary (the imprint ends exactly on the body's faces,
-  and a split's tool must reach past them — a NURBS tool is used bounded, not extended, and a
-  merged face's crease is refused by the split's boolean). The solid is split by each sheet in
-  turn, the boundary surface and the 3D sketch that made it are absorbed, and the body delete
-  removes the split-off pieces (one cut can leave several) chosen in the rebuild. The rebuild
-  search's ordering and pruning cover the new kinds, and its relaxed pass goes first for parts
-  with a surface cut or body delete (the box check can't foresee the pieces they discard). A sweep
-  cut whose path lies in the profile's plane — which SolidCraft's sweep refuses, and a sharp mitre
-  fails its boolean — is decomposed into one extrude cut per straight segment. Python and Rust,
-  with exact parity (the NURBS surface extension matches to 1e-16; the cylinder's surfcut design
-  matches with 0 diffs). The traction-engine cylinder's full native rebuild stays blocked on the
-  upstream sweep-mitre limitation (B-033) compounded by search convergence (working-log 268-273).
+- A sweep cut whose path lies in the profile's plane — which SolidCraft's sweep refuses, and a
+  sharp mitre fails its boolean — is built by sweeping a synthetic profile square to the path at
+  its start, so the native sweep computes the mitre exactly (B-033; Python and Rust). This decodes
+  the sweep from the record; it does not read the saved solid.
 - The vault window works on macOS and Linux (F-048): folder dialogs (`osascript`; `zenity` or
   `kdialog`), Show in Finder or the file manager, finding and opening SolidCraft, and example paths
   and wording that fit the system. Tested with stand-in system commands; see the working log.
@@ -51,6 +30,16 @@ Each release has a survey log in `logs/survey-<version>.md`.
   differences on the pre-2015 samples.
 
 ### Fixed
+- Honesty revert: the decode path no longer sources feature geometry from the part's saved solid.
+  Surface cuts, boundary surfaces, body deletes, ribs, drafts, move-faces and 3D-placed holes were
+  being reconstructed from the saved solid (the answer) rather than decoded from the feature
+  records — which inflated the conversion/rebuild counts and would silently produce wrong geometry
+  on files where the face-tagging differs. That sourcing is removed (Python and Rust); those
+  features are TBD with honest reasons until decoded from the records, and the solid is used only
+  for import bodies and rebuild validation. Honest re-measurement: 27 of 198 sample parts rebuild
+  (was reported as 29) and 20 of 22 sample holes convert (was 22); dimension censuses essentially
+  unchanged. The reconstruction code is kept, unused, for the genuine record-based decode
+  (working-log 277).
 - Construction arcs and circles no longer bound an extrude's profile. The loop finder already
   skipped construction lines but included construction arcs and circles, so a sketch whose
   dimension references had materialized construction copies of its arcs (a boundary surface's

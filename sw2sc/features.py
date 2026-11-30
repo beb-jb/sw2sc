@@ -523,8 +523,11 @@ def read(sw) -> list[Feature] | None:
             else:
                 f.rotation, f.translate = mv[0], tuple(x * 1000 for x in mv[1])
         elif r.cls == "moRib_c":
-            # its wall is read from its own faces in the part's solid, after the tree (_ribs)
-            f = Feature("rib", nm, r.offset, r.cls)
+            # a rib's wall is not decoded from its record; reconstructing it from the part's saved
+            # solid would be copying the answer, not decoding the feature. Left TBD until the
+            # record is genuinely decoded (the solid-evidence code is kept in solidevidence.py)
+            f = Feature("tbd", nm, r.offset, r.cls,
+                        reason="rib: its wall is only in the saved solid, not decoded from the record yet")
         elif r.cls == "moDome_c":
             # a dome: its height is KeyWords' D1 for it; the face it sits on is chosen in the rebuild
             f = Feature("dome", nm, r.offset, r.cls)
@@ -610,20 +613,17 @@ def read(sw) -> list[Feature] | None:
             elif not f.mirror_planes:
                 f.kind, f.reason = "tbd", "split's tool (plane or sketch) not read"
         elif r.cls == "moSurfCut_c":
-            # a cut with a surface: the surface survives in the saved solid as the cut's own
-            # faces (tagged kind 53 with this feature's id) — imported as a sheet and used as
-            # the split's tool in the design. The boundary surface it came from is absorbed
-            # (its geometry is the sheet); the rebuild chooses which piece is kept.
-            f = Feature("surfcut", nm, r.offset, r.cls)
-            f.fid = _fid(b, r)
-            imp_nm = next((x.name for x in reversed(out) if x.cls == "moNetBlend_c"), None) or nm + " surface"
-            f.sheets = _cut_sheet(sw, f.fid, imp_nm)
-            if not f.sheets:
-                f.kind, f.reason = "tbd", "the cutting surface's faces not found in the solid"
+            # a cut with a surface: the cutting surface is only in the part's saved solid (the
+            # faces tagged with this feature's id), not decoded from the record. Copying those
+            # faces would be reconstructing the answer, not decoding the feature. Left TBD until
+            # the surface is genuinely decoded (the solid-evidence code is kept in solidevidence.py)
+            f = Feature("tbd", nm, r.offset, r.cls,
+                        reason="surface cut: its surface is only in the saved solid, not decoded from the record yet")
         elif r.cls == "moDeleteBody_c":
-            # a body delete: which body is chosen in the rebuild (its data record's id isn't
-            # resolved to a body yet)
-            f = Feature("deletebody", nm, r.offset, r.cls)
+            # a body delete: it goes with the surface cut it cleans up after, which isn't decoded
+            # from the record yet (see moSurfCut_c). Left TBD with it.
+            f = Feature("tbd", nm, r.offset, r.cls,
+                        reason="body delete: its body is chosen only against the saved solid, not decoded from the record yet")
         elif r.cls in IMPORTED:
             # SolidWorks has no history for it either: it converts as SolidCraft's import of the
             # body, as it was imported (kept under the feature's name among the local bodies)
@@ -665,7 +665,6 @@ def read(sw) -> list[Feature] | None:
                                                  first=old_file)
         f.fid = _fid(b, r)
         out.append(f)
-    _correct_repeated_sketches(sw, out)
     _shared_sketches(out)
     # the first sketch with no plane reference at all: the three standard planes, for the
     # rebuild check to choose between (a part's first sketch is nearly always on one)
@@ -673,13 +672,18 @@ def read(sw) -> list[Feature] | None:
     if first and not first.sketch.planes and (first.sketch.lines or first.sketch.arcs or first.sketch.circles):
         for fr in STANDARD_PLANES:
             first.sketch.add_plane((fr, (0.0, 0.0, 0.0)), "no plane reference: a standard plane tried")
-    out = _absorb_surface_inputs(out)
     out = _place_holes(out)
-    _edge_lines(sw, out)
-    _hole_planes(sw, out)
-    _hole_point_axes(sw, out)
-    _final_planes(sw, out)
-    _ribs(sw, out)
+    # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
+    # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
+    # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed
+    # fillet/draft/hole/rib/surface geometry from the answer; they are no longer called, and the
+    # features that needed them are TBD until decoded from the records. The code is kept in
+    # solidevidence.py for that genuine decode.
+    for f in out:
+        if f.kind in ("draft", "moveface"):
+            f.kind, f.reason = "tbd", f"{f.kind}'s faces are only in the saved solid, not decoded from the record yet"
+        elif f.kind == "hole" and getattr(f, "points3d", None):
+            f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
     return out
 
 

@@ -945,8 +945,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
         } else if cls == "moRib_c" {
-            // its wall is read from its own faces in the part's solid, after the tree (ribs)
-            f = Feature::new("rib", nm, r.offset, cls);
+            // a rib's wall is only in the part's saved solid, not decoded from its record; copying
+            // it would be reconstructing the answer. Left TBD until genuinely decoded (see Python)
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "rib: its wall is only in the saved solid, not decoded from the record yet".into();
         } else if cls == "moDraft_c" || cls == "moMoveFace_c" {
             // a draft: KeyWords' D1 its angle; a move face (offset): D1 its distance. Which faces,
             // and a draft's neutral plane and pull, are found from the part's own solid (search)
@@ -1087,22 +1089,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.reason = "plane's placement not read".into();
             }
         } else if cls == "moSurfCut_c" {
-            // a cut with a surface: the surface survives in the saved solid as the cut's own
-            // faces (tagged kind 53 with this feature's id) — imported as sheets and used as the
-            // splits' tools in the design. The boundary surface it came from is absorbed; the
-            // rebuild chooses which pieces are kept.
-            f = Feature::new("surfcut", nm, r.offset, cls);
-            f.fid = fid(b, r);
-            let imp_nm = out.iter().rev().find(|x| x.cls == "moNetBlend_c").map(|x| x.name.clone()).unwrap_or_else(|| format!("{nm} surface"));
-            f.sheets = cut_sheet(sw, f.fid, &imp_nm);
-            if f.sheets.is_empty() {
-                f.kind = "tbd".into();
-                f.reason = "the cutting surface's faces not found in the solid".into();
-            }
+            // a cut with a surface: the cutting surface is only in the saved solid (the faces
+            // tagged with this feature's id), not decoded from the record. Copying it would be
+            // reconstructing the answer. Left TBD until genuinely decoded (see Python)
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "surface cut: its surface is only in the saved solid, not decoded from the record yet".into();
         } else if cls == "moDeleteBody_c" {
-            // a body delete: which body is chosen in the rebuild (its data record's id isn't
-            // resolved to a body yet)
-            f = Feature::new("deletebody", nm, r.offset, cls);
+            // a body delete: it goes with the surface cut it cleans up after, which isn't decoded
+            // from the record yet (see moSurfCut_c). Left TBD with it.
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "body delete: its body is chosen only against the saved solid, not decoded from the record yet".into();
         } else if (cls == "mo3DProfileFeature_c" && out.last().is_some_and(|x| x.cls == HOLE)) || hole_3d {
             // a Hole Wizard hole's 3D placement sketch: its points become a sketch of points on a
             // plane through them
@@ -1146,7 +1142,6 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             last_sketch = Some(out.len() - 1);
         }
     }
-    correct_repeated_sketches(sw, &mut out);
     shared_sketches(&mut out);
     // the first sketch with no plane reference at all: the three standard planes, for the
     // rebuild check to choose between (see the Python)
@@ -1158,13 +1153,20 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
         }
     }
-    absorb_surface_inputs(&mut out);
     let mut out = place_holes(out);
-    edge_lines(sw, &mut out);
-    hole_planes(sw, &mut out);
-    hole_point_axes(sw, &mut out);
-    final_planes(sw, &mut out);
-    ribs(sw, &mut out);
+    // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
+    // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
+    // from the answer; they are no longer called, and the features that needed them are TBD until
+    // decoded from the records. The code is kept for that genuine decode. See the Python.
+    for f in out.iter_mut() {
+        if f.kind == "draft" || f.kind == "moveface" {
+            f.reason = format!("{}'s faces are only in the saved solid, not decoded from the record yet", f.kind);
+            f.kind = "tbd".into();
+        } else if f.kind == "hole" && !f.points3d.is_empty() {
+            f.reason = "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet".into();
+            f.kind = "tbd".into();
+        }
+    }
     Some(out)
 }
 
@@ -1384,6 +1386,7 @@ fn transpose(r: &[V3; 3]) -> [V3; 3] {
 /// The faces of the part's own solid by the tag SolidWorks puts on each (with help from
 /// cadkit-kernel: the Parasolid attribute `FACE_ID_2001`; see the Python `_tagged_faces`):
 /// (kind, feature id, local) -> the faces' surface node indices.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMap<(i64, i64, i64), Vec<(i64, i64)>> {
     use crate::parasolid::F;
     let chars = |f: Option<&F>| -> String {
@@ -1438,6 +1441,7 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
 /// A surface cut's cutting sheets [(STEP text, a point on it in mm)]: the saved solid's faces
 /// tagged kind 53 with the cut's feature id (the cut's own imprint), one extended one-face sheet
 /// per face (Converter::cut_sheets). Empty when they aren't there. Python `_cut_sheet`.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn cut_sheet(sw: &SwFile, fid: u32, name: &str) -> Vec<(String, [f64; 3])> {
     let srcs = crate::step::parasolid_sources(sw);
     let Some((_n, data)) = srcs.first() else { return Vec::new() };
@@ -1457,6 +1461,7 @@ fn cut_sheet(sw: &SwFile, fid: u32, name: &str) -> Vec<(String, [f64; 3])> {
 /// A decoded surface cut's inputs: the boundary surface it used is absorbed (its geometry is the
 /// cut's sheet, imported from the solid), and so is a 3D sketch that made the surface's curves
 /// when nothing solid stands between it and the boundary surface. Python `_absorb_surface_inputs`.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn absorb_surface_inputs(feats: &mut [Feature]) {
     let solid = |k: &str| matches!(k, "boss" | "cut" | "revolve" | "revcut" | "sweep" | "sweepcut" | "import");
     for i in 0..feats.len() {
@@ -1504,6 +1509,7 @@ fn kw_angle(text: &str, b: &[u8], lo: usize, hi: usize) -> Option<f64> {
 
 /// A draft's or move face's faces are found by where they end up: the part's own flat faces
 /// (see the Python `_final_planes`).
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn final_planes(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| f.kind == "draft" || f.kind == "moveface") {
         return;
@@ -1530,6 +1536,7 @@ fn final_planes(sw: &SwFile, feats: &mut [Feature]) {
 }
 
 /// The line two planes meet on, as (a point, a unit direction), mm (see the Python `_plane_line`).
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn plane_line(p1: [f64; 3], n1: [f64; 3], p2: [f64; 3], n2: [f64; 3]) -> Option<[[f64; 3]; 2]> {
     let d = [n1[1] * n2[2] - n1[2] * n2[1], n1[2] * n2[0] - n1[0] * n2[2], n1[0] * n2[1] - n1[1] * n2[0]];
     let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -1547,6 +1554,7 @@ fn plane_line(p1: [f64; 3], n1: [f64; 3], p2: [f64; 3], n2: [f64; 3]) -> Option<
 
 /// For each fillet and chamfer edge between two flat faces, the line those faces meet on; and a
 /// fillet's own faces' axes where all are cylinders (see the Python `_edge_lines`).
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn edge_lines(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| (f.kind == "fillet" || f.kind == "chamfer") && !f.edges.is_empty()) {
         return;
@@ -1610,6 +1618,7 @@ fn edge_lines(sw: &SwFile, feats: &mut [Feature]) {
 /// Plane candidates for a hole's placement sketch from the hole's own cylinders in the part's
 /// solid: the idea ported from cadkit-kernel crates/ck-swedit/src/hole.rs, MIT OR Apache-2.0
 /// (the sketch's normal the hole's axis, at its entry). See the Python `_hole_planes`.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn hole_planes(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| f.kind == "hole" && f.profile.is_some()) {
         return;
@@ -1706,6 +1715,7 @@ fn hole_planes(sw: &SwFile, feats: &mut [Feature]) {
 /// tagged cylinder of the hole's radius holds drills no hole in the solid (a construction
 /// point): it is left out, and the solid's own count decides in the rebuild. No axis is guessed.
 /// (Python `_hole_point_axes`.)
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn hole_point_axes(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| f.kind == "hole" && !f.points3d.is_empty()) {
         return;
@@ -1770,6 +1780,7 @@ fn hole_point_axes(sw: &SwFile, feats: &mut [Feature]) {
 }
 
 /// Circular edges in the part's own saved solid, with their loop orientation.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn saved_circular_edges(sw: &SwFile) -> Vec<std::rc::Rc<crate::xtgeom::Edge>> {
     let mut out = Vec::new();
     for (_name, data) in crate::step::parasolid_sources(sw) {
@@ -1793,6 +1804,7 @@ fn saved_circular_edges(sw: &SwFile) -> Vec<std::rc::Rc<crate::xtgeom::Edge>> {
 }
 
 /// Resolve a repeated sketch's ambiguous centres and arc senses from its saved circular edges.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn correct_sketch_from_saved(sk: &mut Sketch, edges: &[std::rc::Rc<crate::xtgeom::Edge>]) {
     let Some((frame, _)) = sk.planes.first() else { return };
     let ([x, y, normal], origin) = *frame;
@@ -1894,6 +1906,7 @@ fn correct_sketch_from_saved(sk: &mut Sketch, edges: &[std::rc::Rc<crate::xtgeom
 }
 
 /// Select contours whose geometry belongs to each repeated feature's own saved side faces.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn select_boss_loops(part: &crate::parasolid::Partition, feats: &mut [Feature], targets: &HashSet<String>) {
     let tagged = tagged_faces(part);
     if tagged.is_empty() {
@@ -1982,6 +1995,7 @@ fn select_boss_loops(part: &crate::parasolid::Partition, feats: &mut [Feature], 
     }
 }
 
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn correct_repeated_sketches(sw: &SwFile, feats: &mut [Feature]) {
     let mut uses: HashMap<String, usize> = HashMap::new();
     for f in feats.iter() {
@@ -2198,6 +2212,7 @@ fn after_what_it_rounds(mut out: Vec<Feature>) -> Vec<Feature> {
 
 /// Points marking where a face is trimmed (metres): the chart points of its intersection-curve
 /// edges and the centres of its circular edges (a hole wall's two ends), as `_face_edge_points`.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn face_edge_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
     let mut out = Vec::new();
     let Some(fc) = part.get(face) else { return out };
@@ -2232,6 +2247,7 @@ fn face_edge_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 
 }
 
 /// The points of a face's vertices (metres), loop by loop, fin by fin (as `_face_points`).
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {    let mut out = Vec::new();
     let Some(fc) = part.get(face) else { return out };
     let (mut lp, mut hops) = (fc.p("loop"), 0);
@@ -2260,6 +2276,7 @@ fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
 
 /// Each rib's wall from its own faces in the part's solid (as `_ribs`). Ported from cadkit-kernel
 /// crates/ck-swedit/src/rib.rs (`rebuild`), MIT OR Apache-2.0.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn ribs(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| f.kind == "rib") {
         return;
@@ -2290,6 +2307,7 @@ fn ribs(sw: &SwFile, feats: &mut [Feature]) {
 
 /// Fills `f.rib` and `f.thin_mm` from the rib's faces (surface type, point, normal, vertices; m),
 /// as `_rib_from_faces`. Ported from cadkit-kernel crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0.
+#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn rib_from_faces(f: &mut Feature, faces: &[(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)]) -> Result<(), &'static str> {
     type V = [f64; 3];
     let dot = |a: V, c: V| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
