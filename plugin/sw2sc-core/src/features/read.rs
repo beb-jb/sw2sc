@@ -92,6 +92,13 @@ pub fn kw_dims(inner: &str) -> Vec<(String, String)> {
     re.captures_iter(inner).map(|c| (c[1].to_string(), c[2].to_string())).collect()
 }
 
+/// KeyWords' dimensions inside `inner` with any name (`Thickness` too), in order.
+pub fn kw_dims_any(inner: &str) -> Vec<(String, String)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r#"<Dimension Name="([^"]+)">([^<]*)</Dimension>"#).unwrap());
+    re.captures_iter(inner).map(|c| (c[1].to_string(), c[2].to_string())).collect()
+}
+
 fn kw_pattern_dims(inner: &str) -> Vec<(String, String)> {
     static R: OnceLock<Regex> = OnceLock::new();
     let re = R.get_or_init(|| Regex::new(r#"<Dimension Name="(D\d+|FIX_\d+)">([^<]*)</Dimension>"#).unwrap());
@@ -716,6 +723,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut local: Option<std::collections::HashMap<String, Vec<u8>>> = None;
     let mut out: Vec<Feature> = Vec::new();
     let mut last_sketch: Option<usize> = None; // index into out
+    let mut flat_seen = false; // a flat-pattern feature has been read: its reference sketches follow
     let fids: HashSet<u32> = named.iter().map(|x| fid(b, &x.1)).collect();
     let rec_offsets: Vec<usize> = recs.iter().map(|x| x.offset).collect();
     for n in 0..named.len() {
@@ -731,7 +739,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         let hole_3d = cls == SKETCH && k0.is_none() && nm.starts_with("3D") && out.last().is_some_and(|x| x.cls == HOLE);
         let last_name = last_sketch.map(|i| out[i].name.clone());
         let mut f: Feature;
-        if cls == SKETCH && !hole_3d {
+        let flat_ref = flat_seen && (nm.starts_with("Bend-Lines") || nm.starts_with("Bounding-Box"));
+        if cls == SKETCH && !hole_3d && !flat_ref {
             let k = k.unwrap();
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
@@ -768,6 +777,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             f = Feature::new("sketch", nm, r.offset, cls);
             f.sketch = Some(sk);
+        } else if cls == SKETCH && !hole_3d {
+            // the flat pattern's bend-lines / bounding-box sketches: reference, no solid
+            f = Feature::new("absorbed", nm, r.offset, cls);
+            f.reason = "the flat pattern's reference sketch; no solid".into();
         } else if cls == "moBossThin_c" || cls == "moCutThin_c" || cls == "moExtruThin_c" {
             // a thin extrude: KeyWords' D1 its depth, D5 its wall's thickness
             f = Feature::new(if cls == "moCutThin_c" { "cut" } else { "boss" }, nm, r.offset, cls);
@@ -1099,9 +1112,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // from the record yet (see moSurfCut_c). Left TBD with it.
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "body delete: its body is chosen only against the saved solid, not decoded from the record yet".into();
-        } else if (cls == "mo3DProfileFeature_c" && out.last().is_some_and(|x| x.cls == HOLE)) || hole_3d {
-            // a Hole Wizard hole's 3D placement sketch: its points become a sketch of points on a
-            // plane through them
+        } else if cls == "mo3DProfileFeature_c" {
+            // a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
+            // 3D patterns, etc. Its points are read from the record; the sketch is written
+            // as a regular sketch with points (the surface is chosen in the rebuild)
             let pts = points_3d(b, r.offset, end);
             match if pts.is_empty() { None } else { placement_from_3d(nm, r.offset, &pts) } {
                 None => {
@@ -1115,6 +1129,67 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.sketch = Some(sk);
                 }
             }
+        } else if cls == "moTemplateSheetMetal_c" {
+            // the sheet-metal rule: thickness, bend radius and k-factor. KeyWords names them
+            // (Thickness; D1 the radius, shown R…; D2 the k-factor, unitless); the record keeps
+            // the lengths exact in metres, which kw_length finds from the shown value
+            f = Feature::new("sheetrule", nm, r.offset, cls);
+            let dims = kw_feature(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default();
+            let (mut thick, mut rad, mut kf) = (None, None, None);
+            static NUM: OnceLock<Regex> = OnceLock::new();
+            let num = NUM.get_or_init(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
+            for (dn, dv) in dims {
+                let dv = unescape(&dv);
+                if dn == "Thickness" {
+                    thick = kw_length(Some(&dv), b, r.offset, end, &mut unit);
+                } else if let Some(rst) = dv.strip_prefix('R') {
+                    rad = kw_length(Some(rst), b, r.offset, end, &mut unit);
+                } else if num.is_match(&dv) {
+                    kf = dv.parse::<f64>().ok();
+                }
+            }
+            match (thick, rad, kf) {
+                (Some(t), Some(r0), Some(k)) if t != 0.0 && r0 != 0.0 => {
+                    f.rule = Some(SheetRuleData { thickness: t, bend_radius: r0, k_factor: k });
+                }
+                _ => {
+                    f.kind = "tbd".into();
+                    f.reason = "sheet-metal rule's thickness, bend radius or k-factor not read".into();
+                }
+            }
+        } else if cls == "moSMBaseFlange_c" {
+            // a base flange: the sketch before it, extruded its depth (KeyWords' D2, exact in
+            // the record). An open contour becomes SolidCraft's sheet_contour, a closed one
+            // sheet_base; the contour's corners bend with the rule's radius
+            f = Feature::new("sheetbase", nm, r.offset, cls);
+            let sk_i = out.iter().rposition(|x| x.kind == "sketch");
+            let dims = kw_feature(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default();
+            let depth = dims.iter().map(|(_, dv)| unescape(dv))
+                .find(|dv| dv.chars().any(|c| c.is_ascii_digit()) && !dv.contains('°'))
+                .and_then(|dv| kw_length(Some(&dv), b, r.offset, end, &mut unit));
+            match (sk_i, depth) {
+                (Some(si), Some(d)) if d != 0.0 => {
+                    f.profile = Some(out[si].name.clone());
+                    f.depth_mm = Some(d);
+                    out[si].sketch.as_mut().unwrap().used = true;
+                }
+                _ => {
+                    f.kind = "tbd".into();
+                    f.reason = "base flange's sketch or depth not read".into();
+                }
+            }
+        } else if cls == "moSketchBend_c" && out.iter().any(|x| x.kind == "sheetbase") {
+            // a sketched bend right after a base flange, with no bend-line sketch or angle of
+            // its own in the records: the base flange's contour already makes the part's bend
+            // (sheet_contour bends the contour's corners with the rule's radius). The rebuild's
+            // comparison with the part's own solid is what shows a bend this doesn't cover
+            f = Feature::new("absorbed", nm, r.offset, cls);
+            f.reason = "no bend line or angle in its record; the base flange's contour makes the bend".into();
+        } else if ["moTemplateFlatPattern_c", "moFlatPattern_c", "moSheetMetal_c", "moUiBend_c"].contains(&cls) {
+            // the flat pattern and its machinery: derived from the folded part, no solid of its own
+            flat_seen = true;
+            f = Feature::new("absorbed", nm, r.offset, cls);
+            f.reason = format!("{cls}: the flat pattern, derived from the folded part; no solid");
         } else {
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = format!("{cls} not converted yet");

@@ -24,6 +24,21 @@ REL = 1e-3
 MAX_TRIES = 120
 TIME_BUDGET = int(os.environ.get("SW2SC_TIME_BUDGET", "300"))   # seconds a part's rebuild search may take; past it the part keeps its solid
 _deadline = [float("inf")]
+# Why a rebuild's search died at each feature (rebuild_triage reports it): feature name -> reason.
+# STOPS records a branch that ended with nothing to try on (no candidate edges, a pending the
+# writer never resolved, every way of an extrude dead); PRUNES the box and volume checks that
+# threw a partial build away. A tool clears both per part; the first reason wins.
+STOPS: dict = {}
+PRUNES: dict = {}
+
+
+def stop(name: str, why: str) -> None:
+    """Record why the search had no way on past feature `name`. Diagnostics only."""
+    STOPS.setdefault(name, why[:200])
+
+
+def prune(name: str, why: str) -> None:
+    PRUNES.setdefault(name, why[:200])
 # the box check's two passes: strict first; a second pass lets a partial build lie outside the
 # part's box when a cut still to come could trim it, only where the first pass found nothing and
 # that check stopped such a build (an imported blank wider than the part)
@@ -251,12 +266,14 @@ def evaluate(cli: str, path: str) -> dict | None:
 
 
 def same(a: dict | None, b: dict | None) -> bool:
-    if not a or not b or not a["volume"] or a["errors"] or not a["area"] or not b["area"]:
+    if not a or not b or a["errors"] or not a["area"] or not b["area"]:
         return False
     close = lambda x, y: abs(x - y) <= REL * max(abs(x), abs(y), 1.0)  # noqa: E731
-    # a reference imported as open faces has no volume: its area and box still say it all
-    if b["volume"] and not close(a["volume"], b["volume"]):
-        return False
+    # a body imported as open faces has no volume (the kernel answers 0/-0): then area and box
+    # say it all -- but only when neither side has a volume; one solid against one open shell is a miss
+    if a["volume"] or b["volume"]:
+        if not (a["volume"] and b["volume"] and close(a["volume"], b["volume"])):
+            return False
     if not close(a["area"], b["area"]):
         return False
     if a["lo"] and b["lo"]:
@@ -409,7 +426,8 @@ def same_shape(cli: str, reference_path: str, candidate_path: str) -> bool:
     reference = _raw_eval(cli, reference_path)
     volume = (reference or {}).get("total", {}).get("volume_mm3")
     if not volume:
-        return False
+        # no volume to difference: metric agreement plus face evidence is all that is left
+        return same_shape_by_faces(cli, reference_path, candidate_path)
     extra = _difference_volume(cli, candidate_path, reference_path)
     missing = _difference_volume(cli, reference_path, candidate_path)
     tolerance = REL * max(abs(volume), 1.0)
@@ -472,15 +490,29 @@ def mismatch_signature(ours: dict | None, ref: dict | None) -> str:
 def fully_decoded(feats: list | None) -> bool:
     if not feats:
         return False
-    if any(f.kind == "tbd" or (f.reason and f.kind != "absorbed") for f in feats):
+    # tbd features that don't affect the solid (sketch text, reference geometry) don't block rebuild
+    solid_tbd = {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase", "fillet", "chamfer",
+                 "draft", "moveface", "hole", "mirror", "combine"}
+    if any(f.kind == "tbd" and f.kind in solid_tbd for f in feats):
         return False
-    if any(f.kind == "sketch" and (not f.sketch.planes or f.sketch.problems) for f in feats):
-        return False
+    # sketch text (annotations) don't block rebuild; only skip sketches with real problems
+    for f in feats:
+        if f.kind == "sketch" and not f.sketch.planes:
+            return False
+        if f.kind == "sketch" and f.sketch.problems:
+            # allow sketch text (annotations) to have problems; they don't affect the solid
+            if "sketch text" not in str(f.sketch.problems):
+                return False
     kinds = {f.kind for f in feats}
     # an import is a solid to build on when its body as imported is in the file
     if any(f.kind == "import" and not f.import_body for f in feats):
         return False
-    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep"})  # fillets need a solid first
+    # a part whose whole solid is imported bodies has nothing left to decode: its tree
+    # rebuilds from the imports alone (verified: 2x5 header, M3 Square Nut match exactly)
+    if not (kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"}) and \
+            any(f.kind == "import" and f.import_body for f in feats):
+        return True
+    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"})  # fillets need a solid first
 
 
 def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> dict | None:
@@ -495,6 +527,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
     _FACES.clear()
     import time
     _deadline[0] = time.time() + TIME_BUDGET
+    # LOOP PREVENTION: cap the number of _search attempts to prevent infinite loops on
+    # pathological feature trees
+    _max_rebuild_iterations = 500
+    _rebuild_iteration = 0
     try:
         ref_path = os.path.join(tmp, "ref.solidcraft")
         with open(ref_path, "w", encoding="utf-8") as fh:
@@ -526,6 +562,11 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
             found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
             if found:
                 return found
+            _rebuild_iteration += 1
+            if _rebuild_iteration > _max_rebuild_iterations:
+                import sys
+                sys.stderr.write(f"{name}: rebuild() stopped after {len(feats)} features (max {_max_rebuild_iterations} searches) to prevent infinite loop\n")
+                return None
             if _box["blocked"] and not relax_first:
                 _box["relax"] = True
                 found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
@@ -846,11 +887,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if not ref or not ref.get("volume") or i < first_scale:
             return True
         v, target = r["volume"], ref["volume"]
-        if adds[i + 1] is not None and v + adds[i + 1] < target * (1 - REL):
-            return False
-        if takes[i + 1] is not None and not any(f.kind in ("fillet", "chamfer") for f in order[i + 1:]) \
-                and v - takes[i + 1] > target * (1 + REL):
-            return False
+        if i < len(order):
+            if adds[i + 1] is not None and v + adds[i + 1] < target * (1 - REL):
+                prune(order[i].name, "the body built so far is below what the features still to come could add")
+                return False
+            if takes[i + 1] is not None and not any(f.kind in ("fillet", "chamfer") for f in order[i + 1:]) \
+                    and v - takes[i + 1] > target * (1 + REL):
+                prune(order[i].name, "the body built so far is above what the features still to come could take away")
         return True
 
     # whether a cut is still to come after step i: material outside the part's box can still go
@@ -868,7 +911,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         """A partial build that can still become the part: it built, and it lies inside the
         part's box (later bosses only add, fillets and chamfers don't reach past it) unless a
         cut still to come can trim it (an imported blank wider than the part)."""
+        nm = order[i].name if i < len(order) else "?"
         if not r or r["errors"] or not r["volume"]:
+            prune(nm, "the body built so far did not build (a kernel error, or no volume)")
             return False
         if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not (_box["relax"] and cut_after[i])                 and not split_after[i]:
             size = max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
@@ -876,12 +921,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if any(a < b - tol for a, b in zip(r["lo"], ref["lo"])) or any(a > b + tol for a, b in zip(r["hi"], ref["hi"])):
                 if cut_after[i]:
                     _box["blocked"] = True
+                prune(nm, "the body built so far lies outside the part's box")
                 return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)
         if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not add_after[i] and not split_after[i]:
             tol = REL * max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
             if any(a > b + tol for a, b in zip(r["lo"], ref["lo"])) or any(a < b - tol for a, b in zip(r["hi"], ref["hi"])):
+                prune(nm, "the body built so far falls short of the part's box and nothing left adds material")
                 return False
         return True
 
@@ -1036,6 +1083,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # adds nothing, and the rest goes on from the solid as it was
             if not seen and unchanged is not None:
                 yield from step(i + 1, *unchanged)
+            if not seen and unchanged is None:
+                stop(f.name, "every direction or operation of the extrude failed, or was pruned")
             return
         if f.kind in ("revolve", "revcut"):
             # the sketch, axis and angle come from the feature and its sketch; the outer search

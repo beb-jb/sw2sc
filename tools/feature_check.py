@@ -19,7 +19,6 @@ import os
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -110,25 +109,32 @@ def _check_one(args) -> dict:
     return row
 
 
-def run_checks(paths, cli, jobs=20) -> list[dict]:
+def run_checks(paths, cli, jobs=20, timeout=900, memory_mb=8192) -> list[dict]:
+    """Check parts in child processes, `jobs` at a time, each killed past `timeout` seconds:
+    a wedged part is recorded as a timeout instead of stalling the whole run."""
     paths = list(paths)
     if not paths:
         return []
-    workers = max(1, min(int(jobs), len(paths)))
-    if workers == 1:
-        return [_check_one((p, cli)) for p in paths]
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(_check_one, [(p, cli) for p in paths]))
+    from part_runner import run_parts
+    cmd = [sys.executable, os.path.abspath(__file__), "--worker"]
+    results, _ = run_parts(paths, lambda p: cmd + [p], jobs=jobs, timeout=timeout, memory_mb=memory_mb)
+    return results
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("folders", nargs="+")
+    ap.add_argument("folders", nargs="*")
+    ap.add_argument("--worker", metavar="PART", help="internal: check one part, print one JSON line")
     ap.add_argument("--out", default=os.path.join("logs", "feature-check.md"))
     ap.add_argument("--keep", help="keep the rebuilt designs here")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--memory-mb", type=int, default=8192)
     a = ap.parse_args(argv)
+    if a.worker:
+        print(json.dumps(_check_one((a.worker, CLI)), default=str))
+        return 0
     status = verify.kernel_status(CLI)   # a rebuild on a stale kernel says nothing about the checkout
     kernel = verify.kernel_line(status)
     print(kernel)
@@ -154,7 +160,7 @@ def main(argv=None) -> int:
         batch = list(itertools.islice(remaining, max(1, a.jobs))) if a.limit else list(remaining)
         if not batch:
             break
-        for row in run_checks(batch, CLI, a.jobs):
+        for row in run_checks(batch, CLI, a.jobs, a.timeout, a.memory_mb):
             attempted = row["status"] in ("no reference", "rebuilt", "mismatch")
             if attempted:
                 n += 1

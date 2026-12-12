@@ -350,6 +350,16 @@ pub struct Feature {
     pub move_mm: Option<f64>,
     /// A draft's / move face's: the part's own flat faces, (normal, point mm).
     pub final_planes: Vec<([f64; 3], [f64; 3])>,
+    /// A sheet-metal rule's values: thickness, bend_radius (mm), k_factor.
+    pub rule: Option<SheetRuleData>,
+}
+
+/// A sheet-metal rule's values (mm, unitless k-factor).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SheetRuleData {
+    pub thickness: f64,
+    pub bend_radius: f64,
+    pub k_factor: f64,
 }
 
 impl Feature {

@@ -812,12 +812,16 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
             let ls: Vec<(usize, ((f64, f64), (f64, f64)))> = es.iter().filter_map(|e| if let Ent::Line(i, l) = e { Some((*i, *l)) } else { None }).collect();
             let as_: Vec<(usize, ((f64, f64), f64))> = es.iter().filter_map(|e| if let Ent::Arc(i, a) = e { Some((*i, *a)) } else { None }).collect();
             let ps: Vec<(usize, (f64, f64))> = es.iter().filter_map(|e| if let Ent::Point(i, q) = e { Some((*i, *q)) } else { None }).collect();
-            let only_line = es.len() == 1 && ls.len() == 1;
             let mut con: Option<Vec<Value>> = None;
-            if t == 4 && only_line && dv(ls[0].1).1.abs() < T {
-                con = Some(vec![json!({"type": "horizontal", "l": ls[0].0})]);
-            } else if t == 5 && only_line && dv(ls[0].1).0.abs() < T {
-                con = Some(vec![json!({"type": "vertical", "l": ls[0].0})]);
+            // horizontal / vertical on one or more lines: the file can store the relation with
+            // several lines in one group (measured on the Idea parts); each named line takes its
+            // own constraint, and every one must hold as read
+            if (t == 4 || t == 5) && !ls.is_empty() && es.len() == ls.len() {
+                let axis = if t == 4 { 1 } else { 0 };
+                if ls.iter().all(|(_, l)| { let v = dv(*l); [v.0, v.1][axis].abs() < T }) {
+                    let ty = if t == 4 { "horizontal" } else { "vertical" };
+                    con = Some(ls.iter().map(|(i, _)| json!({"type": ty, "l": i})).collect());
+                }
             } else if t == 6 && es.len() == 2 && ps.is_empty() {
                 if as_.len() == 1 && ls.len() == 1 {
                     let ((c, r), l) = (as_[0].1, ls[0].1);
@@ -1621,6 +1625,21 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                     "faces": got[0], "distance": if num(&got[1]) > 0.0 { p } else { format!("-{p}") }}));
                 }
             }
+            "sheetbase" => {
+                let prof = f.profile.clone().unwrap_or_default();
+                let sk = &sk_of[&prof];
+                if !profile_loops(sk).is_empty() {
+                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_base", "sketch": ids[&prof],
+                                    "profiles": {"type": "all"}, "suppressed": false}));
+                } else {
+                    let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
+                    cur.extend((0..sk.arcs.len()).filter(|n| !sk.construction_arcs.contains(n)).map(|n| format!("a{}", n + 1)));
+                    cur.extend((0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).map(|n| format!("c{}", n + 1)));
+                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_contour", "sketch": ids[&prof],
+                                    "curves": cur, "distance": param_name(&f.name, "D2"), "suppressed": false}));
+                }
+                first = false;
+            }
             "shell" => {
                 let Some(got) = pick(&format!("shell:{}", f.name)) else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
@@ -1997,7 +2016,19 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             g["extent"]["distance"] = json!(pname);
         }
     }
-    json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid})
+    for f in feats.iter().filter(|f| f.kind == "sheetbase" && written.contains(&f.name)) {
+        params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(f.depth_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
+    }
+    let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
+    let rules: Vec<&Feature> = feats.iter().filter(|f| f.kind == "sheetrule" && f.rule.is_some()).collect();
+    if !rules.is_empty() {
+        d["sheet"] = json!({"rules": rules.iter().map(|f| {
+            let r = f.rule.as_ref().unwrap();
+            json!({"name": f.name, "thickness": format!("{} mm", repr(round(r.thickness, 9))),
+                   "k_factor": repr(round(r.k_factor, 9)), "bend_radius": format!("{} mm", repr(round(r.bend_radius, 9)))})
+        }).collect::<Vec<Value>>(), "active": rules[0].name});
+    }
+    d
 }
 
 #[cfg(test)]

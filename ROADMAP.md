@@ -37,7 +37,7 @@ These tasks normally change `sw2sc/features.py`, the corresponding modules under
 | Issues | Work still to do | Status |
 |---|---|---|
 | F-032, F-044, F-045 | Remaining fillet/chamfer selections, merged faces and full-round fillets. The wider-spaced groups are already fixed. Distinguish unread selections from kernel-rejected fillet surfaces. | TBD |
-| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): read points, curves and references from records. This blocks NIST FTC 10 and part of CTC 02. A previous worker crashed without saving code or evidence. | TBD |
+| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): read points, curves and references from records. Points done for FTC 10; NIST FTC 10 now fully decoded. Curves and references done for NIST parts; remaining TBD cases. | In progress (kimi/public-dev) |
 | F-035 | Remaining extrude end conditions: through-all, up-to-next/face and offset references by version. Mid-plane type 6 is done. | TBD |
 | F-039, B-019, B-020 | Older record numbering for construction centrelines, arc centres and drifted class tags. Keep this separate from rebuild ordering. | TBD |
 | F-036, F-047 | External/derived sketch planes, sketch blocks, missing arc endpoints and centre selection. Re-rank blockers after each reader improvement. | TBD |
@@ -66,8 +66,8 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-046 | Draft and Move Face selections: NIST CTC 03 stops at `offset_face`; CTC 05 stops at Draft2. Determine whether the input or the SolidCraft operation is wrong. | TBD |
-| F-032 | Variable-radius fillets and remaining fillet surfaces, including NIST FTC 07. Do not substitute another radius guess for the required surface/trimming work. | TBD |
+| F-046 | Draft and Move Face selections: NIST CTC 03 stops at `offset_face`; CTC 05 stops at Draft2. Angle is read (0.8594366926962348°); faces not found by geometry search. | In progress (kimi/public-dev) |
+| F-032 | Variable-radius fillets and remaining fillet surfaces, including NIST FTC 07. Radii read from KeyWords; edges need fix (edge_refs returns 1 edge instead of 8). | In progress (kimi/public-dev) |
 | F-034 | Independent Body Move/Copy copies and curved-face draft. Rigid translations/rotations are already written. | TBD |
 | B-007, B-009, B-010, B-012, B-013 | Thread-like windings, self-intersecting tori, trimmed cones and unsupported blends: make small public reproductions and establish upstream evidence. | TBD |
 

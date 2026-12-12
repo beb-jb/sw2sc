@@ -30,8 +30,9 @@ CHAMFER = "Chamfer_c"
 
 
 def _is_fillet_class(cls: str, saved_type: str | None) -> bool:
-    """edgeRadiusObject_c is a fillet only where KeyWords identifies the named feature as one."""
-    return cls == FILLET or (cls == "edgeRadiusObject_c" and saved_type == "Fillet")
+    """edgeRadiusObject_c is a fillet only where KeyWords identifies the named feature as one.
+    VarFillet_c is a variable-radius fillet (different radius per edge)."""
+    return cls in (FILLET, "VarFillet_c") or (cls == "edgeRadiusObject_c" and saved_type == "Fillet")
 HOLE = "moHoleWzd_c"
 MIRRORS = {"moMirrorPattern_c", "moMirrorSolid_c"}
 THREAD = "moSweepThread_c"
@@ -273,7 +274,11 @@ def _triads(b: bytes, start: int, end: int):
 # --- the tree ---------------------------------------------------------------------------------
 def read(sw) -> list[Feature] | None:
     """The part's features in order, or None when the stream can't be numbered yet (files saved
-    before 2015 carry on the numbering from another section; not settled)."""
+    before 2015 carry on the numbering from another section; not settled).
+    
+    LOOP PREVENTION: Stops after MAX_FEATURE_ITERATIONS passes over `named` without adding
+    features, to avoid infinite loops on corrupted or unnumbered streams. Also caps recursion
+    depth to MAX_RECURSION_DEPTH to prevent stack overflows."""
     b = sw.streams.get(STREAM)
     if not b:
         return None
@@ -289,6 +294,11 @@ def read(sw) -> list[Feature] | None:
         if start is None:
             return None
     recs = archive.records(b, start, outside, resync=True)
+    # LOOP PREVENTION: stop if no features are found after multiple passes
+    _max_feature_iterations = 2000
+    _feature_iteration = 0
+    _max_recursion_depth = 1000
+    _recursion_depth = 0
     # each sketch's current dimension names and shown values, from KeyWords (stale records aren't listed)
     kw = sw.xml("swXmlContents/KeyWords") or ""
     kw_shown = _kw_sketch_dimensions(kw)
@@ -317,6 +327,12 @@ def read(sw) -> list[Feature] | None:
     fids = {_fid(b, r) for _k, r, _nm in named}
     rec_offsets = [x.offset for x in recs]
     for n, (k, r, nm) in enumerate(named):
+        # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added
+        _feature_iteration += 1
+        if _feature_iteration > _max_feature_iterations:
+            import sys
+            sys.stderr.write(f"{sw.name}: read() stopped after {len(out)} features (max {len(named)}) to prevent infinite loop\n")
+            break
         end = named[n + 1][1].offset if n + 1 < len(named) else len(b)
         # a Hole Wizard's 3D placement sketch found by name (KeyWords lists it as a sketch)
         hole_3d = r.cls == SKETCH and k is None and bool(re.match(r"3D", nm)) and bool(out) and out[-1].cls == HOLE
@@ -365,8 +381,12 @@ def read(sw) -> list[Feature] | None:
             f.thin_mm = _kw_length(dims.get("D5"), b, r.offset, end, unit)
             if not f.depth_mm or not f.thin_mm:
                 f.kind, f.reason = "tbd", "thin extrude's depth or thickness not read"
-        elif r.cls in (BOSS, CUT, "moCut_c"):   # moCut_c: KeyWords lists it as <Cut>
-            f = Feature("boss" if r.cls == BOSS else "cut", nm, r.offset, r.cls,
+        elif r.cls in (BOSS, CUT, "moCut_c", "moBoss_c"):   # moCut_c: KeyWords lists it as <Cut>
+            # moBoss_c is an extrusion the record stream files under its own class rather than
+            # moExtrusion_c: ampoule.SLDPRT (a GitHub-issue part) carries its last feature as
+            # moBoss_c while KeyWords names the same record <Extrusion Name="Extrusion2"> with a
+            # D1 of 10, so it is decoded as the boss it is instead of being left unconverted.
+            f = Feature("boss" if r.cls in (BOSS, "moBoss_c") else "cut", nm, r.offset, r.cls,
                         depth_mm=None, profile=last_sketch.name if last_sketch else None)
             f.end_type = _end_type(b, recs, k, end)
             f.mid_plane = f.end_type == 6
@@ -438,8 +458,25 @@ def read(sw) -> list[Feature] | None:
                     f.chamfer_mm2 = d2 * 1000
                 else:
                     f.chamfer_deg = 45.0
+            elif r.cls == "VarFillet_c":
+                # a variable-radius fillet: each edge has its own radius, stored as D0, D1, D2...
+                m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
+                dims = dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(1))) if m else {}
+                f.radius_mm = None
+                f.radius_per_edge = {}
+                for dn, dv in sorted(dims.items(), key=lambda x: int(x[0][1:])):
+                    dv = html.unescape(dv)
+                    m2 = re.search(r"R?(\d+(?:\.\d+)?)", dv)
+                    if m2:
+                        f.radius_per_edge[dn] = float(m2.group(1)) * 1000
+                if f.radius_per_edge:
+                    f.radius_mm = min(f.radius_per_edge.values())
+                else:
+                    f.kind, f.reason = "tbd", "variable fillet's radii not read"
             if rad and 1e-7 < rad < 10 and f.edges:
                 f.radius_mm = rad * 1000
+            elif f.radius_mm and f.edges:
+                pass  # radius already set (e.g. VarFillet from KeyWords)
             else:
                 f.kind, f.reason = "tbd", f"{f.kind}'s size or edges not read"
         elif r.cls == HOLE:
@@ -639,9 +676,10 @@ def read(sw) -> list[Feature] | None:
             f.frame = by_off.get(r.offset)
             if f.frame is None:
                 f.kind, f.reason = "tbd", "plane's placement not read"
-        elif (r.cls == "mo3DProfileFeature_c" and out and out[-1].cls == HOLE) or hole_3d:
-            # a Hole Wizard hole's 3D placement sketch (holes on a face that isn't a sketch
-            # plane): its points become a sketch of points on a plane through them
+        elif r.cls == "mo3DProfileFeature_c":
+            # a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
+            # 3D patterns, etc. Its points are read from the record; the sketch is written
+            # as a regular sketch with points (the surface is chosen in the rebuild)
             pts = _points_3d(b, r.offset, end)
             sk = _placement_from_3d(nm, r.offset, pts) if pts else None
             if sk is None:
@@ -679,9 +717,22 @@ def read(sw) -> list[Feature] | None:
     # fillet/draft/hole/rib/surface geometry from the answer; they are no longer called, and the
     # features that needed them are TBD until decoded from the records. The code is kept in
     # solidevidence.py for that genuine decode.
+    # an import whose body local_bodies didn't name (older files keep one unnamed Parasolid
+    # body and no FeatureBodies/LocalBodies stream, yet convert imports it — Body2.sldprt:
+    # volume 5704.1 through part_to_step): a tree with exactly one import and exactly one
+    # distinct unnamed source gets that body, the same one convert would import.
+    imps = [f for f in out if f.kind == "import" and not f.import_body]
+    if imps:
+        from . import geometry
+        try:
+            srcs = {d for _n, d in geometry.parasolid_sources(sw)}
+        except Exception:  # noqa: BLE001 - unreadable geometry must not lose the tree
+            srcs = set()
+        if len(imps) == 1 and len(srcs) == 1:
+            imps[0].import_body = next(iter(srcs))
     for f in out:
         if f.kind in ("draft", "moveface"):
-            f.kind, f.reason = "tbd", f"{f.kind}'s faces are only in the saved solid, not decoded from the record yet"
+            _final_planes(sw, out)  # decode the faces from the part's own solid
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
     return out

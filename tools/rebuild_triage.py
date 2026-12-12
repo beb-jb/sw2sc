@@ -11,7 +11,6 @@ import os
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -88,25 +87,39 @@ def _triage_one(args):
         return path, {"result": f"error {type(e).__name__}: {e}"}
 
 
-def run_triages(paths, cli, budget, jobs=20):
+def worker_cmd(budget) -> list[str]:
+    """The worker command with `--worker` LAST: the part path follows it, so no other option
+    can sit between the flag and its value (argparse reads `--worker --budget ...` as no value)."""
+    return [sys.executable, os.path.abspath(__file__), "--budget", str(budget), "--worker"]
+
+
+def run_triages(paths, cli, budget, jobs=20, timeout=1200, memory_mb=8192):
+    """Triage parts in child processes, `jobs` at a time, each killed past `timeout` seconds:
+    a wedged part is recorded as a timeout instead of stalling the whole run."""
     paths = list(paths)
     if not paths:
         return []
-    workers = max(1, min(int(jobs), len(paths)))
-    if workers == 1:
-        return [_triage_one((p, cli, budget)) for p in paths]
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(_triage_one, [(p, cli, budget) for p in paths]))
+    from part_runner import run_parts
+    cmd = worker_cmd(budget)
+    results, _ = run_parts(paths, lambda p: cmd + [p], jobs=jobs, timeout=timeout, memory_mb=memory_mb)
+    return [(r.get("file"), r.get("triage") or {"result": r.get("error") or "no result"}) for r in results]
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("folders", nargs="+")
+    ap.add_argument("folders", nargs="*")
+    ap.add_argument("--worker", metavar="PART", help="internal: triage one part, print one JSON line")
     ap.add_argument("--names", default="")
     ap.add_argument("--budget", type=float, default=300)
     ap.add_argument("--out", default="")
     ap.add_argument("--jobs", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--memory-mb", type=int, default=8192)
     a = ap.parse_args()
+    if a.worker:
+        cli = verify.find_cli()
+        print(json.dumps({"triage": triage(a.worker, cli, a.budget)}, default=str))
+        return 0
     want = {n.strip() for n in a.names.split(",") if n.strip()}
     cli = verify.find_cli()
     status = verify.kernel_status(cli)   # a rebuild on a stale kernel says nothing about the checkout
@@ -123,7 +136,7 @@ def main():
         seen.add(n)
         paths.append(p)
     lines = [f"kernel | {kernel}"]
-    for p, r in run_triages(paths, cli, a.budget, a.jobs):
+    for p, r in run_triages(paths, cli, a.budget, a.jobs, a.timeout, a.memory_mb):
         if r["result"] == "not fully decoded" and not want:
             continue
         n = os.path.splitext(os.path.basename(p))[0]

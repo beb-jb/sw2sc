@@ -17,6 +17,35 @@ class PublishTests(unittest.TestCase):
     def test_scrub_roots(self):
         self.assertEqual(publish.scrub(r"C:\Work\repo\sw2sc\x.py", {}, [(r"C:\Work\repo", "<repo>")]), r"<repo>\sw2sc\x.py")
 
+    def test_roots_cover_the_private_folders_deepest_first(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            priv = {"folders": [tmp, os.path.join(tmp, "deeper")]}
+            roots = publish.roots_for(priv)
+            rel = [r for r in roots if r[0] != publish.ROOT]
+            # the sync-drive corpus folder is scrubbed like the home documents folder...
+            self.assertIn((os.path.join(tmp, "deeper"), "<parts folder>"), rel)
+            self.assertIn((tmp, "<parts folder>"), rel)
+            # ...deeper paths before shallower ones, so a parent never eats a child's path
+            lens = [len(r[0]) for r in rel]
+            self.assertEqual(lens, sorted(lens, reverse=True))
+
+    def test_tracked_includes_untracked_but_not_ignored(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run = lambda *a: subprocess.run(["git", "-C", tmp, *a], capture_output=True, check=True)
+            run("init", "-q")
+            open(os.path.join(tmp, ".gitignore"), "w").write("out/\n")
+            os.makedirs(os.path.join(tmp, "out"))
+            for p in ("README.md", "WORKING_LOG.md", os.path.join("out", "all-samples.txt")):
+                open(os.path.join(tmp, *p.split("/")), "w").write("x")
+            run("add", "README.md")
+            run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
+            got = {os.path.basename(p) for p in publish.tracked(tmp)}
+            # the committed file and the new (untracked) log are checked; ignored output is not
+            self.assertEqual(got, {"README.md", "WORKING_LOG.md", ".gitignore"})
+
     def test_next_alias(self):
         self.assertEqual(publish.next_alias({"Part A", "Part B"}), "Part C")
         self.assertEqual(publish.next_alias({f"Part {chr(65 + k)}" for k in range(26)}), "Part AA")

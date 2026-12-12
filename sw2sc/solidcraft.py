@@ -282,7 +282,14 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         # Breadth-first so each component's parent is where it is first placed.
         queue = [(tree.root, 0, 0)]
         expanded: set[str] = set()
+        # LOOP PREVENTION: cap the queue size to prevent infinite loops on cyclic assemblies
+        _max_queue_size = 10000
+        _queue_iteration = 0
         while queue:
+            _queue_iteration += 1
+            if _queue_iteration > _max_queue_size:
+                rep.warn(f"assembly processing exceeded {_max_queue_size} iterations; stopping to prevent infinite loop")
+                break
             mid, comp_id, depth = queue.pop(0)
             if mid in expanded:
                 continue

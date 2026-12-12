@@ -1,7 +1,8 @@
 """Publish safely: copy the repository into a clone of the public repository with personal names
 replaced, and check that nothing personal is left.
 
-    python tools/publish.py check [PATH ...]          # scan files (default: this repo's tracked files)
+    python tools/publish.py check [PATH ...]          # scan files (default: this repo's tracked and
+                                                      # untracked, non-ignored files)
     python tools/publish.py export DEST [--rev REV]   # write REV's files into DEST, then check DEST
 
 `export` changes only DEST's working tree: review the result there (GitHub Desktop, `git diff`) and
@@ -136,6 +137,21 @@ def _word(name: str) -> re.Pattern:
     return re.compile(r"(?<![\w])" + re.escape(name) + r"(?![\w])", re.I)
 
 
+def roots_for(priv: dict) -> list[tuple[str, str]]:
+    """The paths export replaces: this repository, every folder of the user's own SolidWorks files
+    (folders.txt, so a test corpus on a sync drive is scrubbed too) and the home folder. Deeper
+    paths first, so a child folder is replaced before its parent would eat the path."""
+    home = os.path.expanduser("~")
+    out = [(ROOT, "<repo>"), (home, "<home>"), (os.path.join(home, "Documents"), "<parts folder>")]
+    seen = {os.path.normcase(x) for x, _ in out}
+    for folder in priv.get("folders", []):
+        k = os.path.normcase(os.path.abspath(folder))
+        if k not in seen:
+            out.append((folder, "<parts folder>"))
+            seen.add(k)
+    return sorted(out, key=lambda r: len(r[0]), reverse=True)
+
+
 def scrub(text: str, aliases: dict, roots: list[tuple[str, str]]) -> str:
     """`text` with the given paths and every private name replaced, longest name first."""
     for path, rep in roots:
@@ -208,7 +224,11 @@ def check_paths(paths: list[str], priv: dict) -> int:
 
 
 def tracked(root: str) -> list[str]:
-    out = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, check=True).stdout
+    """Files that would be published: committed ones plus untracked ones that git would add
+    (--exclude-standard leaves out ignored files such as out/), so a new log is checked before
+    it is committed, not after."""
+    out = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                         capture_output=True, check=True).stdout
     return [os.path.join(root, p) for p in out.decode("utf-8").split("\0") if p]
 
 
@@ -218,8 +238,7 @@ def export(dest: str, rev: str, priv: dict) -> int:
     data = subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", rev], capture_output=True, check=True).stdout
     names = own_names(priv)
     aliases = dict(priv["aliases"])
-    home = os.path.expanduser("~")
-    roots = [(ROOT, "<repo>"), (os.path.join(home, "Documents"), "<parts folder>"), (home, "<home>")]
+    roots = roots_for(priv)
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         for m in tf.getmembers():

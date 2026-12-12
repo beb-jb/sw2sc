@@ -23,8 +23,10 @@ class ParallelCheckTests(unittest.TestCase):
                 self.assertIn("--jobs", r.stdout)
 
     def test_parallel_tools_default_to_twenty_workers(self):
-        self.assertEqual(feature_check.run_checks.__defaults__, (20,))
-        self.assertEqual(rebuild_triage.run_triages.__defaults__[-1], 20)
+        # 20 workers, and every part killed past a timeout or the memory ceiling (a wedged part
+        # must not stop the run): jobs, timeout seconds, memory MiB
+        self.assertEqual(feature_check.run_checks.__defaults__, (20, 900, 8192))
+        self.assertEqual(rebuild_triage.run_triages.__defaults__, (20, 1200, 8192))
         self.assertEqual(feature_blockers.scan.__defaults__[0], 20)
 
     def test_feature_check_parallel_preserves_order_and_read_errors(self):
@@ -41,7 +43,9 @@ class ParallelCheckTests(unittest.TestCase):
             paths = [os.path.join(tmp, f"Part {c}.sldprt") for c in "AB"]
             rows = rebuild_triage.run_triages(paths, "", budget=0.01, jobs=2)
         self.assertEqual([p for p, _r in rows], paths)
-        self.assertTrue(all(r["result"].startswith("error ") for _p, r in rows))
+        # a part that cannot be triaged is recorded as one: from the worker's exit, a timeout,
+        # or an in-process error — never a hang and never a silent "ok"
+        self.assertTrue(all(r["result"].startswith(("error ", "worker", "timeout", "no result")) for _p, r in rows))
 
     def test_triage_budget_defaults_to_five_minutes(self):
         with mock.patch.object(rebuild_triage, "run_triages", return_value=[]) as run, \
@@ -52,6 +56,19 @@ class ParallelCheckTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["rebuild_triage.py", "folder"]):
             rebuild_triage.main()
         self.assertEqual(run.call_args.args[2], 300)
+
+    def test_triage_worker_flag_is_last_so_paths_with_spaces_survive(self):
+        # `--worker --budget 120 <part>` made argparse read the flag as valueless ("expected one
+        # argument"), so every triaged part failed silently (found 2026-12-04). The part path must
+        # follow `--worker` as the last argv element, and argparse must accept that shape.
+        cmd = rebuild_triage.worker_cmd(120)
+        self.assertEqual(cmd[-1], "--worker")
+        path = "D:/a folder/My Part.SLDPRT"
+        with mock.patch.object(rebuild_triage, "triage", return_value={"result": "ok"}) as tri, \
+                mock.patch.object(rebuild_triage.verify, "find_cli", return_value=None), \
+                mock.patch.object(sys, "argv", ["rebuild_triage.py", *cmd[2:], path]):
+            rebuild_triage.main()
+        self.assertEqual(tri.call_args.args[0], path)
 
 
 if __name__ == "__main__":

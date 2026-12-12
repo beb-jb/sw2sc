@@ -252,7 +252,7 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "import" && f.import_body.is_none()) {
         return false;
     }
-    feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep"].contains(&f.kind.as_str()))
+    feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()))
 }
 
 /// Why a rebuild doesn't match, in the shape of a cause.

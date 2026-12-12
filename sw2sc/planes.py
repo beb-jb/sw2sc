@@ -71,6 +71,26 @@ def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
         tail = b[end:end + 10]
         if len(tail) == 10 and tail[:7] == bytes(7) and tail[7] in (0x40, 0xC0):
             by_id[struct.unpack_from("<H", tail, 8)[0]] = ft
+    # numbering drift can swallow a plane object's record: recover it by its shape alone — the
+    # tail (7 zero bytes, a 0x40/0xC0 flag, a u16 id) preceded by a name tag where the name
+    # says it ends ("Mid Plane" files). The frame reads as for a numbered record; a plane
+    # square to the model stores none and takes the standard frame, as above.
+    for m in re.finditer(rb"\x00{7}[\x40\xc0]", b):
+        p = m.start()
+        if p + 10 > len(b):
+            continue
+        pid = struct.unpack_from("<H", b, p + 8)[0]
+        if pid in by_id:
+            continue
+        j = b.rfind(_NAME_TAG, max(0, p - 80), p)
+        if j < 0 or j + 4 + 2 * b[j + 3] != p:
+            continue
+        t = next(_triads(b, p, p + 700), None)
+        if t is not None:
+            v = struct.unpack_from("<12d", b, t)
+            by_id[pid] = ((v[0:3], v[3:6], v[6:9]), v[9:12])
+        else:
+            by_id[pid] = (FRONT, (0.0, 0.0, 0.0))
     if not by_id:
         by_id = _standard_planes_by_name(b)
     return by_id, by_off
