@@ -5,6 +5,17 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-12
+
+### Investigated
+- Follow-up to the reported missing-feature issue. Sketch-relation and dimension handle
+  resolution was audited against the samples' own stored dimension values: the canonical
+  entity-numbering space the writer resolves through is confirmed (99.5% agreement across
+  the deciding cases; an alternate numbering the file also contains is documented as a
+  decoy), the decode gaps found on the way are fixed below, and the residual rebuild
+  mismatches are characterised as geometric rather than decode-level (see ISSUES.md).
+
+
 ### Added
 - A sweep cut whose path lies in the profile's plane — which SolidCraft's sweep refuses, and a
   sharp mitre fails its boolean — is built by sweeping a synthetic profile square to the path at
