@@ -17,4 +17,5 @@ pub mod nurbs;
 pub mod parasolid;
 pub mod xtgeom;
 pub mod step;
+pub mod colours;
 pub mod convert;

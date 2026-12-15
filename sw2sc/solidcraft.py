@@ -480,6 +480,15 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
     rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (matches the solid)"
+    # the part's colours, which the imported solid carried in its STEP styles (F-014)
+    from . import colours
+    try:
+        looks, said = colours.appearances(SwFile(path), [n for g in feats_out for n in g.get("body_names", [])])
+    except Exception as e:  # noqa: BLE001 - colours must not lose the rebuilt tree
+        looks, said = None, f"colours not carried ({type(e).__name__}: {e})"
+    if looks:
+        final["appearances"] = looks
+    rep.stats["colours"] = said
     return final
 
 
