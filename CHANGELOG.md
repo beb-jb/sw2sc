@@ -5,6 +5,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Fixed
+- The plugin's reader decodes `moBoss_c` as a boss, as the Python reader has since 0.19.0: a part
+  whose last boss is filed so now rebuilds in the plugin too (Python/Rust parity).
+
 ## [0.19.0] - 2026-12-12
 
 ### Investigated
