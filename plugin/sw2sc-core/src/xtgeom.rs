@@ -1039,6 +1039,67 @@ impl<'a> Converter<'a> {
         Ok(Loop { edges: out, vertex: None })
     }
 
+    /// A point inside face `idx` (metres), clear of its edges, or None: for a SolidCraft face
+    /// appearance, which finds its face again by a point on it. Parasolid keeps a face on the left
+    /// of its fins seen from outside, so from the middle of an edge the point steps left of the
+    /// fin's direction, square to the face's outward normal, by `step` (at most a fifth of the
+    /// edge), and back onto the surface; a point near any of the face's edges is refused and the
+    /// next edge, longest first, is tried. Python `Converter.face_point`.
+    pub fn face_point(&mut self, idx: i64, step: f64) -> Option<V> {
+        let fnode = self.p.get(idx).filter(|n| n.name == "FACE")?;
+        let sidx = fnode.p("surface");
+        let snode = self.p.get(sidx)?;
+        let natural = (fnode.c("sense") != '-') == sense_plus(snode);
+        let (mut rims, mut bound) = (Vec::new(), Vec::new());
+        let (mut li, mut guard) = (fnode.p("loop"), 0);
+        while li != 0 && guard < 100000 {
+            let lp = self.lp(li).ok()?;
+            for (e, fwd) in &lp.edges {
+                if e.start.is_none() || e.end.is_none() {
+                    continue;
+                }
+                let mut s = edge_samples(e, 17);
+                if s.len() < 17 {
+                    continue;
+                }
+                if !fwd {
+                    s.reverse();
+                }
+                bound.extend(s.iter().copied());
+                let length: f64 = s.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+                rims.push((length, s));
+            }
+            li = self.p.get(li)?.p("next");
+            guard += 1;
+        }
+        rims.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (length, s) in &rims {
+            if *length <= 0.0 {
+                continue;
+            }
+            let (p, t) = (s[8], sub(s[9], s[7]));
+            let n0 = match self.exact_normal(snode, p) {
+                Some(n) => n,
+                None => match self.foot(sidx, p, 0) {
+                    Ok((_q, n)) => n,
+                    Err(_) => continue,
+                },
+            };
+            let n = if natural { n0 } else { mul(n0, -1.0) };
+            let d = cross(n, t);
+            if norm(d) < 1e-12 {
+                continue;
+            }
+            let h = step.min(0.2 * length);
+            let Ok((q, _n)) = self.foot(sidx, add(p, mul(unit(d), h)), 0) else { continue };
+            let clear = bound.iter().map(|b| norm(sub(q, *b))).fold(f64::INFINITY, f64::min) >= 0.4 * h;
+            if q.iter().all(|c| c.is_finite() && c.abs() < 1e6) && clear {
+                return Some(q);
+            }
+        }
+        None
+    }
+
     fn face(&mut self, idx: i64) -> Result<Face, GeomError> {
         let fnode = self.node(idx, "missing face")?;
         let sidx = fnode.p("surface");

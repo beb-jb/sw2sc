@@ -776,6 +776,55 @@ class Converter:
             pass
         return Face(spec, natural != bool(flip), loops, approx, snode.name, colour)
 
+    def face_point(self, idx: int, step: float = 0.0005):
+        """A point inside face `idx` (metres), clear of its edges, or None: for a SolidCraft face
+        appearance, which finds its face again by a point on it. Parasolid keeps a face on the
+        left of its fins seen from outside, so from the middle of an edge the point steps left of
+        the fin's direction, square to the face's outward normal, by `step` (at most a fifth of
+        the edge), and back onto the surface. A point that lands near any of the face's edges is
+        refused and the next edge, longest first, is tried."""
+        fn = self.p.get(idx)
+        if fn is None or fn.name != "FACE":
+            return None
+        sidx = fn.f.get("surface")
+        snode = self.p.get(sidx)
+        if snode is None:
+            return None
+        natural = (fn.f.get("sense") != "-") == (snode.f.get("sense", "+") != "-")
+        rims, bound, li, guard = [], [], fn.f.get("loop"), 0
+        try:
+            while li and guard < 100000:
+                for e, fwd in self.loop(li).edges:
+                    if e.start is None or e.end is None:
+                        continue
+                    s = _edge_samples(e, 17)
+                    s = s if fwd else s[::-1]
+                    bound += s
+                    rims.append((sum(norm(sub(b, a)) for a, b in zip(s, s[1:])), s))
+                li = self.p.get(li).f.get("next")
+                guard += 1
+        except (GeomError, KeyError, TypeError, ValueError, ZeroDivisionError):
+            return None
+        for length, s in sorted(rims, key=lambda r: -r[0]):
+            if length <= 0:
+                continue
+            p, t = s[8], sub(s[9], s[7])
+            try:
+                n0 = self._exact_normal(snode, p)
+                if n0 is None:
+                    n0 = self.foot(sidx, p)[1]
+                n = n0 if natural else mul(n0, -1.0)
+                d = cross(n, t)
+                if norm(d) < 1e-12:
+                    continue
+                h = min(step, 0.2 * length)
+                q, _n = self.foot(sidx, add(p, mul(unit(d), h)))
+            except (GeomError, KeyError, TypeError, ValueError, ZeroDivisionError):
+                continue
+            if all(c == c and abs(c) < 1e6 for c in q) and min(norm(sub(q, b)) for b in bound) >= 0.4 * h:
+                return q
+        return None
+
     # ---- blends ----
     def _blend_surface(self, snode: Node, loops: list) -> nurbs.Surface:
         try:
