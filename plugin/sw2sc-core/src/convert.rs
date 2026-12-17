@@ -168,6 +168,18 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     rep.tree = true;
     let n = feats_out.len();
     rep.summary = format!("{name}: rebuilt from its {n} features (matches the solid SolidWorks saved)");
+    // the part's colours, which the imported solid carried in its STEP styles (F-014)
+    let bodies: Vec<String> = feats_out
+        .iter()
+        .filter_map(|g| g.get("body_names").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let (looks, said) = crate::colours::appearances(sw, &bodies);
+    if let Some(looks) = looks {
+        final_design["appearances"] = looks;
+    }
+    rep.details["colours"] = json!(said);
     Ok((final_design, rep))
 }
 

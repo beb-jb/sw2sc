@@ -18,6 +18,26 @@ use std::collections::{BTreeSet, HashMap};
 pub use read::read;
 
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
+
+/// The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the part's
+/// only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another
+/// number: `Config-228` in a user's part from an issue). With several and no Config-0, which one
+/// is the tree isn't known here: None. Python `feature_stream`.
+pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
+    if sw.streams.contains_key(STREAM) {
+        return Some(STREAM.to_string());
+    }
+    let names: Vec<&String> = sw
+        .streams
+        .keys()
+        .filter(|n| {
+            n.strip_prefix("Contents/Config-")
+                .and_then(|r| r.strip_suffix("-ResolvedFeatures"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    if names.len() == 1 { Some(names[0].clone()) } else { None }
+}
 pub const SKETCH: &str = "moProfileFeature_c";
 pub const BOSS: &str = "moExtrusion_c";
 pub const REVOLVE: &str = "moRevolution_c";

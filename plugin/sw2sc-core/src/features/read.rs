@@ -672,7 +672,8 @@ fn is_fillet_class(cls: &str, saved_type: Option<&str>) -> bool {
 
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
-    let b: &[u8] = sw.streams.get(STREAM)?;
+    let stream = feature_stream(sw)?;
+    let b: &[u8] = sw.streams.get(&stream)?;
     if b.is_empty() {
         return None;
     }
@@ -681,7 +682,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut outside: Option<HashSet<i64>> = None;
     if start.is_none() {
         // files saved before 2015 carry on Contents/Config-0's numbering
-        if let Some(main) = sw.streams.get(&STREAM.replace("-ResolvedFeatures", "")) {
+        if let Some(main) = sw.streams.get(&stream.replace("-ResolvedFeatures", "")) {
             outside = Some(archive::class_numbers(&archive::records(main, Some(0), None, false)).values().copied().collect());
         }
         start = Some(archive::old_start_number(b, outside.as_ref())?);
