@@ -793,8 +793,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's depth or thickness not read".into();
             }
-        } else if cls == BOSS || cls == CUT || cls == "moCut_c" {
-            f = Feature::new(if cls == BOSS { "boss" } else { "cut" }, nm, r.offset, cls);
+        } else if cls == BOSS || cls == CUT || cls == "moCut_c" || cls == "moBoss_c" {
+            // moBoss_c: an extrusion filed under its own class rather than moExtrusion_c (a part
+            // from a GitHub issue carries its last boss so, KeyWords naming it <Extrusion>):
+            // decoded as the boss it is, as the Python reader has done since 0.19.0
+            let is_boss = cls == BOSS || cls == "moBoss_c";
+            f = Feature::new(if is_boss { "boss" } else { "cut" }, nm, r.offset, cls);
             f.profile = last_name;
             f.end_type = end_type(b, &recs, k.unwrap(), end).map(|t| t as i32);
             f.mid_plane = f.end_type == Some(6);
