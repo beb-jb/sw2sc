@@ -21,6 +21,18 @@ from dataclasses import dataclass, field
 from . import archive
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
+_CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
+
+
+def feature_stream(sw) -> str | None:
+    """The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the
+    part's only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries
+    another number: `Config-228` in a user's part from an issue). With several and no Config-0,
+    which one is the tree isn't known here: None."""
+    if STREAM in sw.streams:
+        return STREAM
+    names = [n for n in sw.streams if _CONFIG_STREAM.match(n)]
+    return names[0] if len(names) == 1 else None
 SKETCH = "moProfileFeature_c"
 BOSS = "moExtrusion_c"
 REVOLVE = "moRevolution_c"
@@ -279,7 +291,8 @@ def read(sw) -> list[Feature] | None:
     LOOP PREVENTION: Stops after MAX_FEATURE_ITERATIONS passes over `named` without adding
     features, to avoid infinite loops on corrupted or unnumbered streams. Also caps recursion
     depth to MAX_RECURSION_DEPTH to prevent stack overflows."""
-    b = sw.streams.get(STREAM)
+    stream = feature_stream(sw)
+    b = sw.streams.get(stream) if stream else None
     if not b:
         return None
     start = archive.start_number(b)
@@ -287,7 +300,7 @@ def read(sw) -> list[Feature] | None:
     outside = None
     if start is None:
         # files saved before 2015 carry on Contents/Config-0's numbering
-        main = sw.streams.get(STREAM.replace("-ResolvedFeatures", ""))
+        main = sw.streams.get(stream.replace("-ResolvedFeatures", ""))
         if main:
             outside = set(archive.class_numbers(archive.records(main, 0)).values())
         start = archive.old_start_number(b, outside)

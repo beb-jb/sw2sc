@@ -124,7 +124,7 @@ impl Guest for Importer {
         }
         let name = file.name.rsplit_once('.').map_or(file.name.as_str(), |(n, _)| n).to_string();
         let sw = SwFile::from_bytes(&file.name, &bytes).map_err(|e| invalid("file", e.0))?;
-        if sw.streams.keys().any(|k| k.contains("Assembly")) && !sw.streams.contains_key(sw2sc_core::features::STREAM) {
+        if sw.streams.keys().any(|k| k.contains("Assembly")) && sw2sc_core::features::feature_stream(&sw).is_none() {
             return Err(PluginError::Unsupported("assemblies are not converted by this plugin yet; open their parts".into()));
         }
         control::progress(0.15, "Reading the feature tree and the solid");
