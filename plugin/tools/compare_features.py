@@ -43,7 +43,7 @@ def py_feature(f):
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
         "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
-        "through_all": f.through_all, "mid_plane": f.mid_plane, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
+        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes,
         "mirror_face": face(f.mirror_face), "mirror_planes": [frame(p) for p in f.mirror_planes],
@@ -55,6 +55,10 @@ def py_feature(f):
 
 
 def diff(a, b, path=""):
+    # Curve IDs form a map. Recovery may insert the same entries in a different order.
+    if path.endswith(".curve_of") and isinstance(a, list) and isinstance(b, list):
+        a = sorted(a, key=lambda entry: (entry[0], entry[1]))
+        b = sorted(b, key=lambda entry: (entry[0], entry[1]))
     num = (int, float)
     if isinstance(a, num) and isinstance(b, num) and not isinstance(a, bool) and not isinstance(b, bool):
         if a == b or (math.isnan(a) and math.isnan(b)) or abs(a - b) <= 1e-9 * max(1.0, abs(a)):

@@ -350,6 +350,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     for _t, pid, x, y, _located in raw_points:
         if pid not in sk.points:
             sk.points[pid] = (x, y)
+    _recover_closed_record_profile(b, sk, s, e)
     sk.point_order = list(dict.fromkeys(x[1] for x in raw_points))
     sk.point_order.extend(pid for pid in sk.points if pid not in sk.point_order)
     # a line read with one end only (the other a point that isn't read: projected geometry,
@@ -378,6 +379,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_relation_lines(b, sk, s, e)
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
+    sk.ensure_implicit_origin()
     return tags, listed
 
 
@@ -1058,6 +1060,177 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
     sk.construction, sk.curve_of = cons, curve_of
     sk.problems = [pr for pr in sk.problems if pr not in bad]
     sk.dropped.extend(dropped)
+
+
+def _recover_closed_record_profile(b: bytes, sk: Sketch, s: int, e: int) -> None:
+    """Recover a closed normal contour when point handles produced only a partial sketch.
+
+    Older streams can contain a separate, stale/auxiliary curve population alongside the
+    active profile. Use only located, non-construction curve records, and only when that entire
+    population is non-degenerate and forms closed components. Existing handle geometry must
+    either match this population or already be marked as construction. The curve-record ids stay
+    in `srec_of`; they are a separate namespace from point-handle ids in `curve_of`.
+    """
+    degree_now: dict[int, int] = {}
+    for i, (a, c) in enumerate(sk.lines):
+        if i in sk.construction:
+            continue
+        degree_now[a] = degree_now.get(a, 0) + 1
+        degree_now[c] = degree_now.get(c, 0) + 1
+    for i, (a, c, _ctr) in enumerate(sk.arcs):
+        if i in sk.construction_arcs:
+            continue
+        degree_now[a] = degree_now.get(a, 0) + 1
+        degree_now[c] = degree_now.get(c, 0) + 1
+    has_circle = any(i not in sk.construction_circles for i in range(len(sk.circles)))
+    if (degree_now and all(n == 2 for n in degree_now.values())) or (not degree_now and has_circle):
+        return
+
+    ents = _entities(b, s, e)
+    pts = [x for x in ents if x[0] == "P"]
+    first: dict[int, int] = {}
+    for i, x in enumerate(pts):
+        first.setdefault(x[1], i)
+
+    def point(pos: int):
+        if pos >= len(pts):
+            return None
+        x = pts[pos]
+        if not x[4] or x[1] == 0xFFFFFFFF or first.get(x[1]) != pos:
+            return None
+        return x[1]
+
+    lines, arcs, circles = [], [], []
+    record_ids: set[tuple[str, int]] = set()
+    record_data: dict[tuple[str, int], tuple[int, int, tuple]] = {}
+    degree: dict[int, int] = {}
+    for ent in ents:
+        if ent[0] != "S" or ent[4] != 1:
+            continue
+        _tag, cid, a, c, flag, tail = ent
+        if cid == 0xFFFFFFFF or cid > 0xFFFF:
+            return
+        pa, pc = point(a), point(c)
+        if pa is None or pc is None:
+            return
+        if tail[1] == 0xFFFE:
+            pk = point(tail[0])
+            if pk is None or pk in (pa, pc):
+                return
+            r = math.dist(sk.points[pk], sk.points[pa])
+            if r < TOL or abs(math.dist(sk.points[pk], sk.points[pc]) - r) > 1e-6 * max(r, 1e-3):
+                return
+            if pa == pc:
+                key = ("arc", cid)
+                if key in record_ids:
+                    return
+                record_ids.add(key)
+                record_data[key] = (a, c, tail)
+                circles.append((pk, r))
+            else:
+                key = ("arc", cid)
+                if key in record_ids:
+                    return
+                record_ids.add(key)
+                record_data[key] = (a, c, tail)
+                arcs.append((pa, pc, pk))
+                degree[pa] = degree.get(pa, 0) + 1
+                degree[pc] = degree.get(pc, 0) + 1
+        else:
+            if a == c or math.dist(sk.points[pa], sk.points[pc]) < TOL:
+                return
+            key = ("line", cid)
+            if key in record_ids:
+                return
+            record_ids.add(key)
+            record_data[key] = (a, c, tail)
+            lines.append((pa, pc))
+            degree[pa] = degree.get(pa, 0) + 1
+            degree[pc] = degree.get(pc, 0) + 1
+    if not record_ids or (degree and any(n != 2 for n in degree.values())):
+        return
+    if not degree and not circles:
+        return
+
+    def token_index(token: str, prefix: str, count: int):
+        if not token.startswith(prefix) or not token[len(prefix):].isdigit():
+            return None
+        i = int(token[len(prefix):]) - 1
+        return i if 0 <= i < count else None
+
+    # Refuse a replacement if it would discard any real handle geometry. Carry construction
+    # curves across unchanged, remapping their solidcraft indexes after the recovered contours.
+    aliases: dict[tuple[str, int], str] = {}
+    keep_lines, keep_arcs, keep_circles = [], [], []
+    keep_construction, keep_construction_arcs, keep_construction_circles = set(), set(), set()
+    for key, token in sk.curve_of.items():
+        kind, _hid = key
+        if token.startswith("l"):
+            i = token_index(token, "l", len(sk.lines))
+            if i is None:
+                return
+            edge = sk.lines[i]
+            hit = next((n for n, (a, c) in enumerate(lines) if set(edge) == {a, c}), None)
+            if hit is not None:
+                aliases[key] = f"l{hit + 1}"
+            elif i in sk.construction:
+                keep_lines.append(edge)
+                keep_construction.add(len(lines) + len(keep_lines) - 1)
+                aliases[key] = f"l{len(lines) + len(keep_lines)}"
+            else:
+                return
+        elif token.startswith("a"):
+            i = token_index(token, "a", len(sk.arcs))
+            if i is None:
+                return
+            edge = sk.arcs[i]
+            hit = next((n for n, (a, c, ctr) in enumerate(arcs)
+                        if {edge[0], edge[1]} == {a, c} and edge[2] == ctr), None)
+            if hit is not None:
+                aliases[key] = f"a{hit + 1}"
+            elif i in sk.construction_arcs:
+                keep_arcs.append(edge)
+                keep_construction_arcs.add(len(arcs) + len(keep_arcs) - 1)
+                aliases[key] = f"a{len(arcs) + len(keep_arcs)}"
+            else:
+                return
+        elif token.startswith("c"):
+            i = token_index(token, "c", len(sk.circles))
+            if i is None:
+                return
+            circle = sk.circles[i]
+            hit = next((n for n, (ctr, radius) in enumerate(circles)
+                        if circle[0] == ctr and abs(circle[1] - radius) <= 1e-6 * max(radius, 1e-3)), None)
+            if hit is not None:
+                aliases[key] = f"c{hit + 1}"
+            elif i in sk.construction_circles:
+                keep_circles.append(circle)
+                keep_construction_circles.add(len(circles) + len(keep_circles) - 1)
+                aliases[key] = f"c{len(circles) + len(keep_circles)}"
+            else:
+                return
+        else:
+            return
+
+    sk.lines = lines + keep_lines
+    sk.arcs = arcs + keep_arcs
+    sk.circles = circles + keep_circles
+    sk.construction = keep_construction
+    sk.construction_arcs = keep_construction_arcs
+    sk.construction_circles = keep_construction_circles
+    sk.curve_of = aliases
+    for kind, cid in record_ids:
+        a_pos, c_pos, tail = record_data[(kind, cid)]
+        a, c = point(a_pos), point(c_pos)
+        if kind == "line":
+            # Curve-record ids are kept in their own namespace for dimensions/relations.
+            sk.srec_of[(kind, cid)] = f"l{next(n for n, edge in enumerate(lines) if set(edge) == {a, c}) + 1}"
+        else:
+            ctr = point(tail[0])
+            if a == c:
+                sk.srec_of[(kind, cid)] = f"c{next(n for n, (p, _r) in enumerate(circles) if p == ctr) + 1}"
+            else:
+                sk.srec_of[(kind, cid)] = f"a{next(n for n, edge in enumerate(arcs) if set(edge[:2]) == {a, c} and edge[2] == ctr) + 1}"
 
 
 _SEGMENT = re.compile(rb"\xff\xff\x1f\x00", re.S)

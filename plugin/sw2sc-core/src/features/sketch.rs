@@ -355,6 +355,7 @@ fn read_sketch_once(
     for &(pid, x, y) in &raw_points {
         sk.points.entry(pid).or_insert((x, y));
     }
+    recover_closed_record_profile(b, sk, s, e);
     let mut seen = HashSet::new();
     let mut order = Vec::new();
     for &(pid, _, _) in &raw_points {
@@ -388,6 +389,7 @@ fn read_sketch_once(
     recover_relation_lines(b, sk, s, e);
     recover_axis_operands(sk);
     centres_from_relations(sk);
+    sk.ensure_implicit_origin();
     (tags, listed)
 }
 
@@ -2320,6 +2322,159 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     sk.curve_of = curve_of;
     sk.problems.retain(|p| !bad.contains(p));
     sk.dropped.extend(dropped);
+}
+
+/// Recover a closed normal contour when point handles supplied only partial geometry.
+///
+/// Older streams can contain separate active and stale curve populations in one sketch. Only
+/// located, non-construction records are considered here, and only if the entire set is valid
+/// and closes. Curve-record ids remain in `srec_of`, separate from point-handle ids in
+/// `curve_of`. Python counterpart: `_recover_closed_record_profile`.
+fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+    let mut degree_now: HashMap<u32, usize> = HashMap::new();
+    for (i, &(a, c)) in sk.lines.iter().enumerate() {
+        if sk.construction.contains(&i) { continue; }
+        *degree_now.entry(a).or_default() += 1;
+        *degree_now.entry(c).or_default() += 1;
+    }
+    for (i, &(a, c, _)) in sk.arcs.iter().enumerate() {
+        if sk.construction_arcs.contains(&i) { continue; }
+        *degree_now.entry(a).or_default() += 1;
+        *degree_now.entry(c).or_default() += 1;
+    }
+    let has_circle = (0..sk.circles.len()).any(|i| !sk.construction_circles.contains(&i));
+    if (!degree_now.is_empty() && degree_now.values().all(|n| *n == 2)) || (degree_now.is_empty() && has_circle) {
+        return;
+    }
+
+    let ents = entities(b, s, e);
+    let pts: Vec<(u32, f64, f64, bool)> = ents.iter().filter_map(|x| {
+        if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }
+    }).collect();
+    let mut first = HashMap::new();
+    for (i, p) in pts.iter().enumerate() { first.entry(p.0).or_insert(i); }
+    let point = |pos: u16| -> Option<u32> {
+        let i = pos as usize;
+        if i >= pts.len() || !pts[i].3 || pts[i].0 == 0xFFFF_FFFF || first.get(&pts[i].0) != Some(&i) { None }
+        else { Some(pts[i].0) }
+    };
+    let dist = |a: u32, c: u32| (sk.points[&a].0 - sk.points[&c].0).hypot(sk.points[&a].1 - sk.points[&c].1);
+    let mut lines = Vec::new();
+    let mut arcs = Vec::new();
+    let mut circles = Vec::new();
+    let mut record_ids = HashSet::new();
+    let mut degree: HashMap<u32, usize> = HashMap::new();
+    for ent in &ents {
+        let Ent::S(cid, a, c, flag, tail) = ent else { continue };
+        if *flag != 1 { continue; }
+        if *cid == 0xFFFF_FFFF || *cid > 0xFFFF { return; }
+        let (Some(pa), Some(pc)) = (point(*a), point(*c)) else { return };
+        if tail[1] == 0xFFFE {
+            let Some(ctr) = point(tail[0]) else { return };
+            if ctr == pa || ctr == pc { return; }
+            let r = dist(ctr, pa);
+            if r < TOL || (dist(ctr, pc) - r).abs() > 1e-6 * r.max(1e-3) { return; }
+            let key = ("arc", *cid as u16);
+            if !record_ids.insert(key) { return; }
+            if pa == pc { circles.push((ctr, r)); }
+            else {
+                arcs.push((pa, pc, ctr));
+                *degree.entry(pa).or_default() += 1;
+                *degree.entry(pc).or_default() += 1;
+            }
+        } else {
+            if a == c || dist(pa, pc) < TOL { return; }
+            if !record_ids.insert(("line", *cid as u16)) { return; }
+            lines.push((pa, pc));
+            *degree.entry(pa).or_default() += 1;
+            *degree.entry(pc).or_default() += 1;
+        }
+    }
+    if record_ids.is_empty() || (!degree.is_empty() && degree.values().any(|n| *n != 2)) || (degree.is_empty() && circles.is_empty()) {
+        return;
+    }
+
+    let old_curve_of = sk.curve_of.clone();
+    let mut aliases: IndexMap<(String, u16), String> = IndexMap::new();
+    let mut keep_lines = Vec::new();
+    let mut keep_arcs = Vec::new();
+    let mut keep_circles = Vec::new();
+    let mut keep_construction = std::collections::BTreeSet::new();
+    let mut keep_construction_arcs = std::collections::BTreeSet::new();
+    let mut keep_construction_circles = std::collections::BTreeSet::new();
+    let index = |token: &str, prefix: char, len: usize| -> Option<usize> {
+        let n = token.strip_prefix(prefix)?.parse::<usize>().ok()?;
+        (n > 0 && n <= len).then_some(n - 1)
+    };
+    for i in 0..sk.lines.len() {
+        let edge = sk.lines[i];
+        let hit = lines.iter().position(|&(a, c)| (edge.0 == a && edge.1 == c) || (edge.0 == c && edge.1 == a));
+        if let Some(n) = hit {
+            for (key, token) in &old_curve_of {
+                if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", n + 1)); }
+            }
+        } else if sk.construction.contains(&i) {
+            keep_lines.push(edge);
+            keep_construction.insert(lines.len() + keep_lines.len() - 1);
+            for (key, token) in &old_curve_of {
+                if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", lines.len() + keep_lines.len())); }
+            }
+        } else { return; }
+        if !sk.curve_of.values().any(|token| index(token, 'l', sk.lines.len()) == Some(i)) && !sk.construction.contains(&i) { return; }
+    }
+    for i in 0..sk.arcs.len() {
+        let edge = sk.arcs[i];
+        let hit = arcs.iter().position(|&(a, c, ctr)| (edge.0 == a && edge.1 == c || edge.0 == c && edge.1 == a) && edge.2 == ctr);
+        if let Some(n) = hit {
+            for (key, token) in &old_curve_of {
+                if index(token, 'a', sk.arcs.len()) == Some(i) { aliases.insert(key.clone(), format!("a{}", n + 1)); }
+            }
+        } else if sk.construction_arcs.contains(&i) {
+            keep_arcs.push(edge);
+            keep_construction_arcs.insert(arcs.len() + keep_arcs.len() - 1);
+            for (key, token) in &old_curve_of {
+                if index(token, 'a', sk.arcs.len()) == Some(i) { aliases.insert(key.clone(), format!("a{}", arcs.len() + keep_arcs.len())); }
+            }
+        } else { return; }
+        if !sk.curve_of.values().any(|token| index(token, 'a', sk.arcs.len()) == Some(i)) && !sk.construction_arcs.contains(&i) { return; }
+    }
+    for i in 0..sk.circles.len() {
+        let circle = sk.circles[i];
+        let hit = circles.iter().position(|&(ctr, r)| circle.0 == ctr && (circle.1 - r).abs() <= 1e-6 * r.max(1e-3));
+        if let Some(n) = hit {
+            for (key, token) in &old_curve_of {
+                if index(token, 'c', sk.circles.len()) == Some(i) { aliases.insert(key.clone(), format!("c{}", n + 1)); }
+            }
+        } else if sk.construction_circles.contains(&i) {
+            keep_circles.push(circle);
+            keep_construction_circles.insert(circles.len() + keep_circles.len() - 1);
+            for (key, token) in &old_curve_of {
+                if index(token, 'c', sk.circles.len()) == Some(i) { aliases.insert(key.clone(), format!("c{}", circles.len() + keep_circles.len())); }
+            }
+        } else { return; }
+        if !sk.curve_of.values().any(|token| index(token, 'c', sk.circles.len()) == Some(i)) && !sk.construction_circles.contains(&i) { return; }
+    }
+    sk.lines = lines.clone(); sk.lines.extend(keep_lines);
+    sk.arcs = arcs.clone(); sk.arcs.extend(keep_arcs);
+    sk.circles = circles.clone(); sk.circles.extend(keep_circles);
+    sk.construction = keep_construction;
+    sk.construction_arcs = keep_construction_arcs;
+    sk.construction_circles = keep_construction_circles;
+    sk.curve_of = aliases;
+    for ent in &ents {
+        let Ent::S(cid, a, c, flag, tail) = ent else { continue };
+        if *flag != 1 || *cid > 0xFFFF { continue; }
+        let (Some(pa), Some(pc)) = (point(*a), point(*c)) else { continue };
+        if tail[1] == 0xFFFE {
+            let Some(ctr) = point(tail[0]) else { continue };
+            let token = if pa == pc { format!("c{}", circles.iter().position(|x| x.0 == ctr).unwrap() + 1) }
+                else { format!("a{}", arcs.iter().position(|x| (x.0 == pa && x.1 == pc || x.0 == pc && x.1 == pa) && x.2 == ctr).unwrap() + 1) };
+            sk.srec_of.insert(("arc".into(), *cid as u16), token);
+        } else {
+            let n = lines.iter().position(|x| (x.0 == pa && x.1 == pc) || (x.0 == pc && x.1 == pa)).unwrap();
+            sk.srec_of.insert(("line".into(), *cid as u16), format!("l{}", n + 1));
+        }
+    }
 }
 
 #[cfg(test)]

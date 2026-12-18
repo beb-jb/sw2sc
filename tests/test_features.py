@@ -782,3 +782,246 @@ def test_plane_record_flag_then_bare_minus_one():
     from sw2sc.features import _plane_record
     b = b"\x16\x81" + b"\x83\x80\x02\x00" + bytes(29) + b"\x01" + bytes(11) + b"\xff" * 4 + b"\x00\x8d"
     assert _plane_record(b, 0, False) == (0xFFFFFFFF, len(b) - 2)
+
+
+def _v2015_file(streams):
+    """A minimal 2015+ container holding the given streams, as sw2sc's SwFile reads it: a run of
+    records, each a per-file 4-byte tag, the 14 00 06 00 08 00 marker, u32 kind, u32 checksum,
+    u32 packed size, u32 raw size, u32 name length, the name with each byte's nibbles swapped,
+    then raw DEFLATE data."""
+    import struct
+    import zlib
+    tag = b"\x11\x22\x33\x44"
+    mark = b"\x14\x00\x06\x00\x08\x00"
+    out = bytearray()
+    for name, blob in streams.items():
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        data = co.compress(blob) + co.flush()
+        nm = bytes(((b << 4) | (b >> 4)) & 0xFF for b in name.encode("latin-1"))
+        out += tag + mark + struct.pack("<IIIII", 0, 0, len(data), len(blob), len(nm)) + nm + data
+    return bytes(out)
+
+
+def test_mo_boss_c_is_a_boss_not_a_tbd():
+    """ampoule.SLDPRT (a GitHub-issue part) carries its last feature, a boss extrude, under its
+    own class moBoss_c rather than moExtrusion_c, while KeyWords names the same record
+    <Extrusion Name="Extrusion2"> with a D1 of 10: it decodes as that boss at that depth, not as
+    a TBD (issue #3)."""
+    import struct
+    import tempfile
+    from sw2sc.swfile import SwFile
+    # the record stream: a start number, then moBoss_c brought in as a new class, then the
+    # record's own data: a node tag, FF FE FF, the name's length and its UTF-16 name
+    s = (struct.pack("<I", 100) + b"\x00\x00" + b"\xff\xff" + struct.pack("<H", 1) +
+         struct.pack("<H", 8) + b"moBoss_c" + b"\x00\x81" + b"\xff\xfe\xff" +
+         bytes([len("Extrusion2")]) + "Extrusion2".encode("utf-16le") +
+         bytes(8) + struct.pack("<H", 68))  # the zero/flag bytes and id a real record carries
+    kw = (b'<FeatureSet><Extrusion id="68" Name="Extrusion2">'
+          b'<Dimension Name="D1">10</Dimension></Extrusion></FeatureSet>')
+    fd, path = tempfile.mkstemp(suffix=".SLDPRT")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(_v2015_file({"Contents/Config-0-ResolvedFeatures": s, "swXmlContents/KeyWords": kw}))
+    try:
+        feats = features.read(SwFile(path))
+    finally:
+        os.unlink(path)
+    assert feats is not None and len(feats) == 1
+    assert feats[0].name == "Extrusion2"
+    # the boss branch ran: it took the depth from KeyWords' D1 (the tbd fallback reads none) and
+    # set the profile it then couldn't find, because this stream holds no sketch record
+    assert feats[0].depth_mm == 10.0
+    assert feats[0].reason == "the sketch it uses wasn't found"
+
+
+def test_the_issue_part_decodes_its_mo_boss():
+    """The part GitHub issue #3 was filed against, read end to end: its last feature, a boss
+    extrude stored as moBoss_c, decodes as that boss at its KeyWords depth. Skipped where the
+    file isn't on this PC (it came from the issue's attachment, not the corpus)."""
+    from sw2sc.swfile import SwFile
+    path = os.environ.get("SW2SC_AMPOULE", "samples/ampoule.SLDPRT")
+    if not os.path.isfile(path):
+        raise unittest.SkipTest("ampoule.SLDPRT not on this PC (issue attachment, not corpus)")
+    feats = features.read(SwFile(path))
+    assert feats is not None
+    f = next(x for x in feats if x.name == "Extrusion2")
+    assert f.kind == "boss"
+    assert f.depth_mm is not None and abs(f.depth_mm - 10.0) < 1e-6
+    # its two length parameters carry opposing signed depth echoes: the both-ways signal the file
+    # states, which the rebuild's symmetric extent turns into the pins' y +/-10 mm (measured)
+    assert f.both_ways
+    sides = {nm: (sg, mm) for nm, sg, mm in f.depth_sides_mm}
+    assert set(sides) == {"D1", "D2"}
+    assert sides["D1"][0] == 1 and sides["D2"][0] == -1
+    assert all(abs(mm - 10.0) < 1e-9 for _, mm in sides.values())
+    design = features.design("case", feats, {})
+    for item in design["features"]:
+        if item["type"] == "sketch":
+            ids = [c["id"] for c in item["sketch"]["curves"]]
+            assert len(ids) == len(set(ids))
+    assert design["features"][-2]["plane"]["plane"]["y_dir"] == [0, 0, 1]
+    assert design["features"][-1]["extent"]["direction"] == "symmetric"
+    assert next(p["expr"] for p in design["params"] if p["name"] == "Extrusion2_D1") == "20.0"
+
+
+# --- both-ways extrude detection (ampoule's Extrusion2: D1 +10 mm, D2 -10 mm, no end spec) -----
+def _length_record(name, value, echo=None, pad_to=623):
+    """Bytes of a moLengthParameter_c record the production parsers read back, laid out as the
+    file lays them out: the value double where _param_value finds it, then the padding a real
+    feature-depth record carries up to `pad_to` bytes, with the record's signed depth echo at
+    data+89 where ampoule's sit (echo None: the record keeps no signed copy, as most do)."""
+    import struct
+    enc = name.encode("utf-16le")
+    head = (b"\x00\x00" + b"\x81\xff" + b"\xff\xfe\xff" + bytes([len(name)]) + enc +
+            bytes(8) + b"\xff" * 4 + bytes(4) + b"\x00\x00" + struct.pack("<d", value))
+    body = bytearray(head + bytes(max(0, pad_to - len(head))))
+    if echo is not None and 91 + 8 <= pad_to:
+        struct.pack_into("<d", body, 91, echo)   # data+89: the record's own tag takes 2 bytes
+    return bytes(body)
+
+
+def _depth_sides_case(*specs):
+    """A feature record slot followed by the length records given as (name, value, echo[, pad_to])
+    specs, as _depth_sides reads them."""
+    from sw2sc import archive
+    b = b"\x00" * 4
+    recs = [archive.Record(offset=0, number=0, cls="moExtrusion_c", new_class=False)]
+    for i, spec in enumerate(specs):
+        recs.append(archive.Record(offset=len(b), number=i + 1, cls="moLengthParameter_c", new_class=False))
+        b += _length_record(spec[0], spec[1], spec[2], *(spec[3:]))
+    return b, recs, 0, len(b)
+
+
+def test_opposing_signed_depths_are_the_both_ways_signal():
+    # ampoule's Extrusion2 as the file stores it: D1 +0.01 m, D2 -0.01 m (metres in the records)
+    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.01), ("D2", 0.01, -0.01))
+    assert features._depth_sides(b, recs, k, end) == [("D1", 1, 10.0), ("D2", -1, 10.0)]
+
+
+def test_blind_second_direction_from_issue_6():
+    from sw2sc.swfile import SwFile
+    path = os.environ.get("SW2SC_T06", "samples/t06.SLDPRT")
+    if not os.path.isfile(path):
+        raise unittest.SkipTest("T06 issue attachment not on this PC")
+    feats = features.read(SwFile(path))
+    boss = next(f for f in feats if f.kind == "boss")
+    assert boss.end_type == 0 and boss.both_ways
+    assert boss.depth_sides_mm == [("D1", 1, 10.0), ("D2", -1, 4.0)]
+    design = features.design("case", feats, {})
+    extent = design["features"][-1]["extent"]
+    assert extent["direction"] == "positive"
+    params = {p["name"]: p["expr"] for p in design["params"]}
+    assert params[extent["distance"]] == "10.0"
+    assert params[extent["distance2"]] == "4.0"
+
+
+def test_unequal_both_ways_preserve_second_distance():
+    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0, both_ways=True,
+                            depth_sides_mm=[("D1", 1, 10.0), ("D2", -1, 4.0)])
+    for direction in ("positive", "negative"):
+        extent = features.extrude_feature(boss, 2, 1, direction, "new_body")["extent"]
+        assert extent["distance2"] == "4.0"
+    assert "distance2" not in features.extrude_feature(boss, 2, 1, "symmetric", "new_body")["extent"]
+
+
+def test_equal_values_without_signed_echoes_are_not_the_signal():
+    # the value-equality guess fired here; the file says nothing about direction (a thin
+    # extrude's D5 wall can equal its D1 depth, and no record keeps a signed copy)
+    b, recs, k, end = _depth_sides_case(("D1", 0.00175, None), ("D5", 0.00175, None))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_echoes_of_the_same_sign_are_one_direction():
+    b, recs, k, end = _depth_sides_case(("D3", 0.00635, -0.00635), ("D4", 0.00035, -0.00035))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_a_single_length_is_not_a_signal():
+    b, recs, k, end = _depth_sides_case(("D1", 0.015, -0.015))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_an_echo_of_another_magnitude_is_not_a_depth():
+    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.02), ("D2", 0.01, -0.02))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_small_records_are_sketch_dimensions_not_depths():
+    # 71-byte dimension records are a sketch's, not a feature depth's: the size gate stops them
+    b, recs, k, end = _depth_sides_case(("D1", 0.044, None, 73), ("D2", 0.044, None, 73))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_lengths_out_of_range_do_not_count():
+    # a zero and a 200 m record are not depths: neither side is read
+    b, recs, k, end = _depth_sides_case(("D0", 0.0, 0.0), ("D1", 200.0, -200.0))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_one_name_counts_once():
+    # the readings are told apart by name: two records under one name are a single reading
+    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.01), ("D1", 0.01, -0.01))
+    assert features._depth_sides(b, recs, k, end) == []   # the first record's sign stands alone
+
+
+def test_recovered_line_can_end_at_implicit_origin():
+    for line in [(2, 0), (0, 2)]:
+        sk = sketch({2: (5, 0)}, lines=[line])
+        sk.construction.add(0)
+        written = features.sketch_feature(sk, 1)["sketch"]
+        assert sk.points[0] == (0.0, 0.0)
+        assert sk.point_order == [2]
+        assert len(written["points"]) == 2
+        assert written["points"][0]["fixed"]
+        assert 0 in (written["curves"][0]["a"], written["curves"][0]["b"])
+
+
+def test_horizontal_relation_tolerance_is_in_metres():
+    for rise_mm, accepted in [(0.04, True), (0.06, False), (4.0, False)]:
+        sk = sketch({1: (0, 0), 2: (5, rise_mm)}, lines=[(1, 2)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(4, [[("line", 1)]])]
+        cons = features.sketch_feature(sk, 1)["sketch"]["constraints"]
+        assert bool(cons) == accepted
+
+
+def test_origin_distance_ignores_coincident_points():
+    for a, b in [(5, 6), (6, 5)]:
+        sk = sketch({a: (0, 0), b: (0, 0), 2: (5, 0)}, circles=[(2, 0.002)])
+        sk.curve_of = {("arc", 7): "c1"}
+        sk.dims = [("D8", "sgPntPntDist", 0.005, [("sgArcHandle", 7), ("sgLineHandle", 0)])]
+        c = features.sketch_feature(sk, 1)["sketch"]["constraints"][0]
+        assert c["type"] == "distance" and c["p"] == 0 and c["q"] != 0
+
+
+def test_default_boss_preserves_signed_depths_and_explicit_choices():
+    sk = sketch({2: (5, 0)}, circles=[(2, 0.002)])
+    profile = features.Feature("sketch", "S", 0, features.SKETCH, sketch=sk)
+    boss = features.Feature("boss", "B", 1, features.BOSS, profile="S", depth_mm=10.0,
+                            both_ways=True, depth_sides_mm=[("D1", 1, 10.0), ("D2", -1, 10.0)])
+    for choices, direction, length in [({}, "symmetric", "20.0"), ({"B": ("negative", "new_body")}, "negative", "10.0")]:
+        d = features.design("case", [profile, boss], choices)
+        assert d["features"][-1]["extent"]["direction"] == direction
+        assert d["params"][0]["expr"] == length
+
+
+def test_doubled_span_is_for_both_ways_bosses_only():
+    from sw2sc import verify
+    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0)
+    boss.both_ways = True
+    boss.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 10.0)]
+    assert verify._both_ways_spans(boss) == {"symmetric": 20.0}   # the total, reached each way
+    unequal = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0)
+    unequal.both_ways = True
+    unequal.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 4.0)]
+    assert verify._both_ways_spans(unequal) is None   # a symmetric extent cannot place unequal sides
+    cut = features.Feature("cut", "C", 2, features.CUT, depth_mm=10.0)
+    cut.both_ways = True
+    cut.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 10.0)]
+    assert verify._both_ways_spans(cut) is None                   # cuts keep the flag, unsearched
+    boss.through_all = True
+    assert verify._both_ways_spans(boss) is None
+    boss.both_ways, boss.through_all = False, False
+    assert verify._both_ways_spans(boss) is None
+    boss.both_ways = True
+    boss.depth_sides_mm = []
+    assert verify._both_ways_spans(boss) is None                  # the flag without decoded sides
