@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-18
+
 ### Fixed
 - The plugin's reader decodes `moBoss_c` as a boss, matching the Python reader.
 - Write equal opposing boss depths as a symmetric total span and unequal blind depths as two distances (issues #6 and #12). Preserve separate construction axes when resolving repeated line handles, constrain origin distances to the fixed origin, and prevent sketch IDs from being mistaken for reference planes in Python. Correct the Python relation tolerance to 0.05 mm.
