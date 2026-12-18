@@ -55,6 +55,10 @@ def py_feature(f):
 
 
 def diff(a, b, path=""):
+    # Curve IDs form a map. Recovery may insert the same entries in a different order.
+    if path.endswith(".curve_of") and isinstance(a, list) and isinstance(b, list):
+        a = sorted(a, key=lambda entry: (entry[0], entry[1]))
+        b = sorted(b, key=lambda entry: (entry[0], entry[1]))
     num = (int, float)
     if isinstance(a, num) and isinstance(b, num) and not isinstance(a, bool) and not isinstance(b, bool):
         if a == b or (math.isnan(a) and math.isnan(b)) or abs(a - b) <= 1e-9 * max(1.0, abs(a)):
