@@ -8,7 +8,7 @@ keeping the model **structure**.
   SDK, needs no SolidWorks licence, and contains no proprietary code. File layouts
   come from public specifications (Microsoft MS-CFB and MS-OLEPS, the Office
   custom-properties schema) and from studying sample files. See `docs/clean-room.md`.
-* **No dependencies.** Python 3.9+ standard library only.
+* **Python reader.** Python 3.9+ standard library. Verified feature rebuilds also require `solidcraft-cli`.
 
 ## Usage
 
@@ -29,27 +29,35 @@ python tools/rebuild_triage.py <folder> --names A,B --jobs 8  # where parts' reb
 Keep referenced part files next to the assembly (any subfolder works). Without them the
 structure still converts, but those parts' properties and feature trees are missing.
 
-## What is migrated (v0.17.1)
+## What is migrated (v0.19.1)
+
+The Python converter handles parts and assemblies. The Rust plugin opens individual
+`.sldprt` files directly in SolidCraft. Assembly conversion is available through the
+Python command line.
 
 | SolidWorks | SolidCraft |
 |---|---|
-| Assembly tree, nested subassemblies at any depth | components + occurrences (a definition used many times is one component) |
-| Instance placement (4×4, metres) | occurrence `transform` (mm), grounded |
-| Instance numbers (`bearing<3>`) | occurrence name `bearing:3` |
-| Hidden / suppressed instances | `visibility.hidden_occurrences` (suppressed ones are logged too) |
-| Custom properties | component `metadata` (description, part number, revision, author…) and `properties` |
-| Feature tree: sketches (points, lines, arcs, circles, construction lines, dimensions, relations, offsets), extrudes and cuts (thin, up to a face, through all), revolves, fillets, chamfers, Hole Wizard holes, mirrors, patterns, threads, domes, shells | SolidCraft features of the same kind, each sketch dimension and depth a model parameter (`Sketch2_D1`, `Boss_Extrude1_D1`). A part is written this way only when rebuilding its tree in SolidCraft matches SolidWorks' own solid (volume, area and box within 0.1 %); otherwise it keeps the imported solid and the tree is listed with what is missing |
-| Feature tree (names, types, sketch use, dimension values), material, configurations, source file | component metadata under `io.sw2sc.solidworks`, including a TBD entry for every feature not converted |
+| Assembly tree and nested subassemblies | Components and occurrences. Repeated definitions share a component. Assembly traversal has depth and size limits. |
+| Instance placement and number (`bearing<3>`) | Grounded occurrence with a `transform` in millimetres and a name such as `bearing:3`. |
+| Hidden or suppressed instances | Occurrence paths in `visibility.hidden_occurrences`. Suppressed instances are also reported. |
+| Custom properties | The Python converter maps recognized fields to `metadata` and other values to `properties` where available. |
+| Sketches and dimensions | Supported points, lines, arcs, circles, construction geometry, dimensions and relations become editable sketch data and model parameters when the tree rebuilds. |
+| Part features | Supported cases include bosses and cuts, revolves, fillets, chamfers, holes, mirrors, patterns, sweeps, shells, threads and domes. Converted depths and sketch dimensions can be model parameters. |
+| Saved part solid | The converter checks the rebuilt tree against the solid saved in the file. Checks include volume, area and bounding box at a 0.1% tolerance, plus geometric comparison. If rebuilding cannot be verified, it keeps the imported solid when available. |
+| Feature history and document information | `io.sw2sc.solidworks` metadata records source information and feature status. The Python reader also records available material, configuration names and feature details. Import reports identify features that remain TBD. |
 
-Part geometry comes from the Parasolid solids stored inside each part, written as STEP text
-into an Import feature in the part's component. It is exact for analytic and B-spline faces.
-Fillets and a few other surface types are close fits, and some of those parts open in
-SolidCraft as surfaces instead of closed solids. Each conversion reports how many faces were
-fitted or left out; `--no-geometry` converts structure only.
+The Python feature-tree check requires `solidcraft-cli`. The plugin uses SolidCraft's
+evaluation interface. Assembly components are imported as solids by the Python
+assembly conversion. Keep referenced files available for their geometry and properties.
 
-**Not yet:** mates → joints; draft; full-round fillets; some sketches whose arcs are read as
-circles (their second end has no point record); standing models up (SolidWorks is Y-up).
-See `ISSUES.md`.
+Imported geometry is reconstructed from the Parasolid data saved in the part and
+written as a STEP Import feature. Some surfaces are approximated or omitted, which
+can leave an open body. Conversion reports describe these losses. Use `--no-geometry`
+for structure and properties only.
+
+**Current limits** include assembly mates to joints, independent configuration
+models, and some feature and surface layouts. The plugin does not open assemblies
+yet. See [ISSUES.md](ISSUES.md) and [ROADMAP.md](ROADMAP.md) for current work.
 
 ## SolidCraft plugin: open `.sldprt` files directly
 
