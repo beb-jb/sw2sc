@@ -251,6 +251,20 @@ impl Sketch {
         Sketch { name: name.into(), offset, ..Default::default() }
     }
 
+    /// Recovery can name the sketch origin as point 0 without a point record.
+    /// Preserve the file's point order for handle resolution.
+    pub fn ensure_implicit_origin(&mut self) {
+        let uses_origin = self.lines.iter().any(|&(a, b)| a == 0 || b == 0)
+            || self.arcs.iter().any(|&(a, b, c)| a == 0 || b == 0 || c == 0)
+            || self.circles.iter().any(|&(c, _)| c == 0);
+        if uses_origin && !self.points.contains_key(&0) {
+            if self.point_order.is_empty() {
+                self.point_order.extend(self.points.keys().copied());
+            }
+            self.points.insert(0, (0.0, 0.0));
+        }
+    }
+
     pub fn add_plane(&mut self, plane: &Frame, how: &str, first: bool) {
         if self.planes.iter().any(|(p, _)| same_frame(p, plane)) {
             return;
@@ -309,6 +323,13 @@ pub struct Feature {
     pub mid_plane: bool,
     /// moEndSpec_c type, when read.
     pub end_type: Option<i32>,
+    /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
+    /// reaches its per-side depths each way about the plane (ampoule's Extrusion2, its pins
+    /// y +/-10 mm from D1 +10 and D2 -10).
+    pub both_ways: bool,
+    /// A both-ways extrude's decoded sides: [(name, sign, mm)], the file's own per-direction
+    /// depths. Empty unless `both_ways` is set. Mirrors sw2sc Feature.depth_sides_mm.
+    pub depth_sides_mm: Vec<(String, i32, f64)>,
     /// A revolve's angle.
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).

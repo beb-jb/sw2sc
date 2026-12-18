@@ -34,13 +34,33 @@ impl Report {
         self.items.push((severity.into(), title.into(), subject.into(), message.into(), code.into()));
     }
 
-    /// The loss report SolidCraft's importer interface takes.
+    /// The loss report SolidCraft's importer interface accepts. Keep full
+    /// feature details in `details` when the host's display limits are reached.
     pub fn to_json(&self) -> Value {
-        json!({
-            "summary": self.summary,
-            "items": self.items.iter().map(|(s, t, sub, m, c)| json!({"severity": s, "title": t, "subject": sub, "message": m, "code": c})).collect::<Vec<_>>(),
-            "details": self.details,
-        })
+        fn printable(text: &str, max: usize) -> String {
+            text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+        }
+        const MAX_ITEMS: usize = 4096;
+        let keep = if self.items.len() > MAX_ITEMS { MAX_ITEMS - 1 } else { self.items.len() };
+        let mut items: Vec<Value> = self.items.iter().take(keep).map(|(s, t, sub, m, c)| {
+            let message = printable(m, 1024);
+            let message = if message.is_empty() { "No additional details were recorded.".into() } else { message };
+            json!({"severity": s, "title": printable(t, 120), "subject": printable(sub, 256),
+                   "message": message, "code": printable(c, 128)})
+        }).collect();
+        if keep < self.items.len() {
+            items.push(json!({"severity": "info", "title": "Additional report entries",
+                "subject": "", "message": format!("{} additional entries are available in the report details.", self.items.len() - keep),
+                "code": "report_truncated"}));
+        }
+        let mut details = self.details.clone();
+        if keep < self.items.len() {
+            if !details.is_object() {
+                details = json!({"original_details": details});
+            }
+            details["report_items"] = json!(self.items);
+        }
+        json!({"summary": printable(&self.summary, 240), "items": items, "details": details})
     }
 }
 
@@ -231,6 +251,26 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_fits_host_limits_and_keeps_full_details() {
+        let mut report = Report { summary: "é\n".repeat(300), details: json!({"full": true}), ..Default::default() };
+        report.item("info", &"é".repeat(150), &"x".repeat(300), "\n", &"c".repeat(150));
+        let value = report.to_json();
+        assert!(value["summary"].as_str().unwrap().chars().count() <= 240);
+        let item = &value["items"][0];
+        for (field, max) in [("title", 120), ("subject", 256), ("message", 1024), ("code", 128)] {
+            let text = item[field].as_str().unwrap();
+            assert!(text.chars().count() <= max && !text.chars().any(char::is_control));
+        }
+        assert!(!item["message"].as_str().unwrap().trim().is_empty());
+        for _ in 0..4096 { report.item("info", "", "", "kept", ""); }
+        let value = report.to_json();
+        assert_eq!(value["items"].as_array().unwrap().len(), 4096);
+        assert_eq!(value["items"][4095]["code"], "report_truncated");
+        assert_eq!(value["details"]["full"], true);
+        assert_eq!(value["details"]["report_items"].as_array().unwrap().len(), 4097);
+    }
 
     #[test]
     fn mirror_and_pattern_feature_references_follow_the_renumbering() {

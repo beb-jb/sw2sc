@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 
 from . import features
+from .design import _both_ways_spans
 
 REL = 1e-3
 MAX_TRIES = 120
@@ -831,6 +832,7 @@ def outside_loops(sk, plane, ref) -> list:
     return sorted(set(out_ids))
 
 
+
 def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None):
     """Complete designs, built feature by feature: an extrude takes each direction that changes
     the solid built so far (a boss adds to it, a cut takes from it; a way that does nothing or
@@ -1002,6 +1004,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     reach = [sum((p - q) * m for p, q, m in zip(cn, o, n)) for cn in corners]
                     up, down = max(reach), -min(reach)
                     spans = {"positive": up, "negative": down, "symmetric": 2 * max(up, down)}
+            if not spans:
+                spans = _both_ways_spans(f) or {}
             # a sketch whose plane reads through the origin may be on a face of the body so far
             # whose plane wasn't stored: it is tried from each side of the body's box along its normal
             starts = []

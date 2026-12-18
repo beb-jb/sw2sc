@@ -17,6 +17,8 @@ use crate::verify::{fully_decoded, gap, same, Eval, Evaluator, MAX_FILLET_CHOICE
 
 pub const MAX_TRIES: usize = 120;
 
+use crate::design::both_ways_spans;
+
 /// How the search went, for the import report.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -891,6 +893,13 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
+            // two equal length parameters: the doubled symmetric span joins the
+            // plain ones (both_ways_spans; mirrors verify.py)
+            if spans.is_empty() {
+                if let Some(s) = both_ways_spans(&f) {
+                    spans.insert("symmetric", s);
+                }
+            }
             // a sketch whose plane reads through the origin may be on a face of the body so far
             // whose plane wasn't stored: it is tried from each side of the body's box along its normal
             let mut starts: Vec<f64> = Vec::new();
@@ -1584,5 +1593,34 @@ mod tests {
         let mut empty = Product::new(&[]);
         assert_eq!(empty.next(), Some(vec![]));
         assert_eq!(empty.next(), None);
+    }
+}
+
+#[cfg(test)]
+mod both_ways_spans_tests {
+    use super::*;
+
+    /// The summed span is for both-ways bosses with equal decoded sides only: cuts keep the flag
+    /// but the search leaves them be, unequal sides a symmetric extent cannot place, and
+    /// through-all / no-flag / no-sides features get nothing.
+    #[test]
+    fn doubled_span_is_for_both_ways_bosses_only() {
+        let mut f = Feature { kind: "boss".into(), both_ways: true, depth_mm: Some(10.0),
+                              depth_sides_mm: vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 10.0)],
+                              ..Default::default() };
+        assert_eq!(both_ways_spans(&f), Some(20.0)); // the total distance, reached each way
+        f.depth_sides_mm = vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 4.0)];
+        assert_eq!(both_ways_spans(&f), None);       // symmetric cannot place unequal sides
+        f.depth_sides_mm = vec![];
+        assert_eq!(both_ways_spans(&f), None);       // the flag without decoded sides
+        f.depth_sides_mm = vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 10.0)];
+        f.kind = "cut".into();
+        assert_eq!(both_ways_spans(&f), None);
+        f.kind = "boss".into();
+        f.through_all = true;
+        assert_eq!(both_ways_spans(&f), None);
+        f.through_all = false;
+        f.both_ways = false;
+        assert_eq!(both_ways_spans(&f), None);
     }
 }

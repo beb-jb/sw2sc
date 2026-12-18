@@ -21,7 +21,8 @@ different row without editing the same feature region.
 
 | Issues | Exact scope | Owner / branch | Status |
 |---|---|---|---|
-| B-028, F-038 | Resolve the shared `sgPntPntDist` loss first: 195 single-dimension-blocker and 1,434 any-part cases in the private census; verify values and references, then continue down the dimension classes | `kimi/public-dev` | In progress |
+| F-006 | Equal and unequal opposing blind boss depths verified in the native and WASM Ampoule and T06 builds. Check depth echoes across other layouts and end conditions. | Unassigned | TBD |
+| B-028, F-038 | Resolve the shared `sgPntPntDist` loss first. Verify values and references across samples, then continue down the dimension classes | `kimi/public-dev` | In progress |
 
 - **TBD** means available to claim. **In progress** requires an owner/branch and a current scope.
 - Do not start work in another row's active scope. Split broad issues by record layout or operation.
@@ -68,7 +69,7 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 |---|---|---|
 | F-046 | Draft and Move Face selections: NIST CTC 03 stops at `offset_face`; CTC 05 stops at Draft2. Angle is read (0.8594366926962348°); faces not found by geometry search. | In progress (kimi/public-dev) |
 | F-032 | Variable-radius fillets and remaining fillet surfaces, including NIST FTC 07. Radii read from KeyWords; edges need fix (edge_refs returns 1 edge instead of 8). | In progress (kimi/public-dev) |
-| F-034 | Independent Body Move/Copy copies and curved-face draft. Rigid translations/rotations are already written. | TBD |
+| F-034 | Investigate independent body Move/Copy and curved-face draft records across public samples. Rigid translations/rotations are already written. | Qwen, evidence review | In progress |
 | B-007, B-009, B-010, B-012, B-013 | Thread-like windings, self-intersecting tori, trimmed cones and unsupported blends: make small public reproductions and establish upstream evidence. | TBD |
 
 Do not patch around a SolidCraft kernel rejection with invented geometry. Use the open-source target

@@ -14,10 +14,34 @@ from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops
                         revolve_axes, revolve_axis_options, select_sketch_loops, with_centres)
 
 
+def _both_ways_spans(f):
+    """A boss whose length parameters carry opposing signed depths reaches its
+    per-side depth each way about the sketch plane (ampoule's pins, y +/-10 mm from D1 +10 and
+    D2 -10). SolidCraft's symmetric extent is the total distance, so the summed span is tried
+    alongside the plain ones when the sides are equal. Unequal sides use distance2.
+    Cuts carry the flag too, but the writer currently applies it to bosses."""
+    if f.kind == "boss" and f.both_ways and not f.through_all:
+        mms = sorted(mm for _, _, mm in getattr(f, "depth_sides_mm", None) or [])
+        if len(mms) == 2 and abs(mms[0] - mms[1]) <= 1e-9 * max(1.0, mms[0]):
+            return {"symmetric": mms[0] + mms[1]}
+    return None
+
+
+def _both_ways_depth2(f):
+    """The second blind distance when a symmetric extent cannot represent both sides."""
+    if f.kind == "boss" and f.both_ways and not f.through_all and not f.mid_plane:
+        sides = {name: (sign, mm) for name, sign, mm in f.depth_sides_mm}
+        if len(f.depth_sides_mm) == 2 and set(sides) == {"D1", "D2"}:
+            (s1, d1), (s2, d2) = sides["D1"], sides["D2"]
+            if s1 == -s2 and d1 > 0 and d2 > 0 and abs(d1 - d2) > 1e-9 * max(1.0, d1):
+                return d2
+    return None
+
 # --- SolidCraft features ------------------------------------------------------------------------
 def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
+    sk.ensure_implicit_origin()
     if sk.plane is None:
         # the plane reference is undecoded: the sketch still carries its curves, dimensions and
         # relations, which live in the plane's own 2-D space, so it is written on the default
@@ -33,7 +57,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     def pt(pid):
         if pid not in index:
             u, v = sk.points[pid]
-            if pid == 1 and abs(u) < 1e-12 and abs(v) < 1e-12:
+            if pid in (0, 1) and abs(u) < 1e-12 and abs(v) < 1e-12:
                 index[pid] = 0          # SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
                 return 0
             index[pid] = len(pts)
@@ -67,6 +91,19 @@ def param_name(sketch: str, dim: str) -> str:
     SolidCraft's expressions read a leading digit as a number."""
     n = re.sub(r"\W", "_", f"{sketch}_{dim}")
     return "_" + n if n[:1] in "0123456789" and n else n
+
+
+def _recovered_line(sk, curves, index, a, b):
+    """Reuse directed segments across dimension and relation handles."""
+    # A coincident profile edge must not absorb a construction axis.
+    for i, segment in enumerate(sk.lines):
+        if segment == (a, b) and i in sk.construction:
+            return f"l{i + 1}"
+    sk.construction.add(len(sk.lines))
+    sk.lines.append((a, b))
+    cid = f"l{len(sk.lines)}"
+    curves.append({"a": index[a], "b": index[b], "construction": True, "id": cid, "type": "line"})
+    return cid
 
 
 def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, list]:
@@ -213,6 +250,25 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                                 cons.append({"type": "parallel", "a": cindex[cids[0]], "b": cindex[cids[1]], "id": f"k{len(cons) + 1}"})
                                 con = {"type": "point_line_distance", "p": pidx(pid), "l": cindex[cids[1]]}
                                 break
+        elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 2 and len({k for k, _h in crv}) == 2 \
+                and ("line", 0) in crv and ("line", 0) not in sk.curve_of:
+            # A "line" handle numbered 0 is the sketch origin: the origin_horizontal branch above
+            # already reads it that way, and ampoule.SLDPRT proves the point - its Esquisse6 D2 is
+            # 3.8750mm between the origin and a circle's centre, in a sketch that reads no lines at
+            # all, so no line record could ever name that handle. The value still has to match and
+            # both ends still have to be points the design can constrain, so a wrong guess costs
+            # nothing but the dimension it was already losing.
+            arc = next((c for c in crv if c[0] == "arc"), None)
+            centre = None
+            if arc and curve_id(*arc):
+                cid = curve_id(*arc)
+                if cid[0] == "c" and 0 < int(cid[1:]) <= len(sk.circles):
+                    centre = sk.circles[int(cid[1:]) - 1][0]
+                elif cid[0] == "a" and 0 < int(cid[1:]) <= len(sk.arcs):
+                    centre = sk.arcs[int(cid[1:]) - 1][2]
+            # A coincident free point is not the fixed sketch origin.
+            if centre in P and pidx(centre) not in (None, 0) and abs(math.hypot(*P[centre]) - val) < 1e-9:
+                con = {"type": "distance", "p": 0, "q": pidx(centre)}
         elif cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") and not (cls == "sgPntPntDist" and len(crv) == 1):
             for mode in ("offset", "direct", "position", "position1"):
                 pts = point_options(handles, mode)
@@ -256,27 +312,6 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 distance = abs((p[0] - pa[0]) * dy - (p[1] - pa[1]) * dx) / length if length else -1
                 if abs(distance - val) < 1e-9 and pidx(centre) is not None:
                     con = {"type": "point_line_distance", "p": pidx(centre), "l": cindex[line_cid]}
-        elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 2 and len({k for k, _h in crv}) == 2 \
-                and any(k == "line" and h == 0 for k, h in crv):
-            # A "line" handle numbered 0 is the sketch origin: the origin_horizontal branch above
-            # already reads it that way, and ampoule.SLDPRT proves the point - its Esquisse6 D2 is
-            # 3.8750mm between the origin and a circle's centre, in a sketch that reads no lines at
-            # all, so no line record could ever name that handle. The value still has to match and
-            # both ends still have to be points the design can constrain, so a wrong guess costs
-            # nothing but the dimension it was already losing.
-            arc = next((c for c in crv if c[0] == "arc"), None)
-            centre = None
-            if arc and curve_id(*arc):
-                cid = curve_id(*arc)
-                if cid[0] == "c" and 0 < int(cid[1:]) <= len(sk.circles):
-                    centre = sk.circles[int(cid[1:]) - 1][0]
-                elif cid[0] == "a" and 0 < int(cid[1:]) <= len(sk.arcs):
-                    centre = sk.arcs[int(cid[1:]) - 1][2]
-            if centre is not None:
-                org = next((pid for pid, pt in P.items() if abs(pt[0]) < TOL and abs(pt[1]) < TOL), None)
-                if org is not None and org != centre and abs(math.dist(P[org], P[centre]) - val) < 1e-9 \
-                        and pidx(org) is not None and pidx(centre) is not None:
-                    con = {"type": "distance", "p": pidx(org), "q": pidx(centre)}
         elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 1 and crv[0][0] == "line" and sum(c == "sgPointHandle" for c, _h in handles) == 1:
             for mode in ("offset", "direct", "position", "position1"):
                 pts = point_options(handles, mode)
@@ -448,21 +483,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     pa, pc = geom[0], geom[1]
                     if pa not in index or pc not in index:
                         continue
-                    # A handle the reader already has a segment for must not become a second copy:
-                    # ampoule's Esquisse3 names line handles 0, 1 and 2, and 0 and 2 recover to the
-                    # same segment as 1, so the sketch ended up with three identical lines. The
-                    # duplicates were registered in no curve table, so the relation that named them
-                    # still could not resolve - and as lines on no loop they were offered back as
-                    # revolve centrelines, multiplying a search that could not change the answer.
-                    dup = next((i for i, have in enumerate(sk.lines) if have == (pa, pc)), None)
-                    if dup is None:
-                        sk.lines.append((pa, pc))
-                        sk.construction.add(len(sk.lines) - 1)
-                        cid = f"l{len(sk.lines)}"
-                    else:
-                        cid = f"l{dup + 1}"
-                    sk.srec_of[key] = cid   # as the later recovery below does, so the operand resolves
-                    curves.append({"a": index[pa], "b": index[pc], "construction": True, "id": cid, "type": "line"})
+                    cid = _recovered_line(sk, curves, index, pa, pc)
                 else:
                     pa, pc, pk = geom
                     if pa not in index or pc not in index or pk not in index:
@@ -474,7 +495,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     curves.append({"a": index[a2], "b": index[c2], "c": index[pk], "construction": True,
                                    "id": cid, "type": "arc"})
                 sk.srec_of[key] = cid
-                cindex[cid] = len(curves) - 1
+                cindex.setdefault(cid, len(curves) - 1)
             overlay[key] = sk.srec_of[key]
         written = False
         if overlay:
@@ -942,24 +963,9 @@ def _operand_resolves(sk: "Sketch", h: tuple) -> bool:
     return any(sk.srec_of.get((k, hid + c)) or sk.curve_of.get((k, hid + c)) for c in _curve_shifts(sk))
 
 
-# Relation kinds whose own checks are absolute distances (mm), so a looser tier means "the
-# file's point sits a hair off the line it names" and not "a different angle is acceptable":
-# horizontal/vertical (per-axis), coincident/point-on-curve/midpoint/intersection (point-line
-# distance), level/plumb (coordinate difference), equal (length/radius difference), concentric
-# (centre distance). The angle-semantics kinds (6 tangent, 7 parallel, 8 perpendicular, 11
-# symmetric, 27 collinear) keep the strict tiers: measured corpus-wide their residuals are large
-# (parallel's median is 0.5 mm) or the check is relative (a 0.05 tier would wave through 3 deg).
-_LOOSE_TOL_KINDS = (4, 5, 9, 12, 13, 14, 25, 26, 28, 56, 57)
-
-
+# Sketch coordinates are metres. The relaxed pass is 0.05 mm, as in Rust.
 def _tol_tiers(kind: int) -> tuple:
-    """The tolerance tiers a relation kind is read at, strictest first: the file's own numbers
-    exactly, a polishing tier, then - only for the absolute-distance kinds and only when nothing
-    holds tighter - 0.05 mm. Measured (out/reldiag-corpus-after.json): the geometry drops that
-    survive the strict tiers have residuals quantised at 0.0175/0.02/0.04 mm on sketches whose
-    features are 0.03 mm - the file's own point genuinely sits that far off the curve it names,
-    and the relation is the file's assertion either way; the rebuild check gates the solid."""
-    return (1e-9, 5e-5, 5e-2) if kind in _LOOSE_TOL_KINDS else (1e-9, 5e-5)
+    return (1e-9, 5e-5)
 
 
 def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: list,
@@ -1042,19 +1048,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
             if key[0] == "line":
                 pa, pc = geom
                 if pa in index and pc in index:
-                    # Dedupe as above: a handle whose segment the sketch already has must reuse it,
-                    # not add a copy. ampoule's Esquisse3 recovered handles 1 and 2 onto the same
-                    # segment the reader had already read as l1, giving three identical lines, two of
-                    # them offered back as revolve centrelines that could not change the answer.
-                    dup = next((i for i, have in enumerate(sk.lines) if have == (pa, pc)), None)
-                    if dup is None:
-                        sk.lines.append((pa, pc))
-                        sk.construction.add(len(sk.lines) - 1)
-                        cid = f"l{len(sk.lines)}"
-                    else:
-                        cid = f"l{dup + 1}"
-                    curves.append({"a": index[pa], "b": index[pc], "construction": True, "id": cid, "type": "line"})
-                    sk.srec_of[key] = cid
+                    sk.srec_of[key] = _recovered_line(sk, curves, index, pa, pc)
             else:
                 pa, pc, pk = geom
                 if pa in index and pc in index and pk in index:
@@ -1270,12 +1264,16 @@ def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operat
                 "operation": operation, "profiles": prof,
                 "extent": {"convention": "total_distance", "direction": direction, "distance": distance, "to": list(to)},
                 **({"body_names": [f.name]} if operation == "new_body" else {})}
-    return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
+    result = {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
             "operation": operation, "profiles": prof,
             "extent": ({"convention": "total_distance", "direction": direction, "distance": "0", "through_all": True}
                        if f.through_all else
                        {"convention": "total_distance", "direction": direction, "distance": repr(round(f.depth_mm, 9))}),
             **({"body_names": [f.name]} if operation == "new_body" else {})}
+    depth2 = _both_ways_depth2(f) if direction in ("positive", "negative") else None
+    if depth2 is not None and not f.through_all:
+        result["extent"]["distance2"] = repr(round(depth2, 9))
+    return result
 
 
 def face_sketch(name: str, fid: int, at, body: str) -> dict:
@@ -1361,7 +1359,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             f.sketch.relations_written = max(f.sketch.relations_written, sk.relations_written)
             f.sketch.relations_skipped = sk.relations_skipped
         elif f.kind in ("boss", "cut"):
+            span = (fillets or {}).get("span:" + f.name)
             d, op = choices.get(f.name, ("positive", None))
+            if f.name not in choices and span is None:
+                sides = _both_ways_spans(f)
+                if sides:
+                    d, span = "symmetric", sides["symmetric"]
             if op is None:
                 op = "new_body" if first else ("cut" if f.kind == "cut" else "join")
             if f.end_type == 5 and "to:" + f.name not in (fillets or {}):
@@ -1393,8 +1396,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 # the square's region: its outer loop the square, the sketch's loops its holes
                 g["id"], g["sketch"] = nid, sk_g["id"]
                 g["profiles"] = {"type": "curves", "loops": [[f"l{nl + n + 1}" for n in range(4)]]}
-            span = (fillets or {}).get("span:" + f.name)
-            if span is not None:   # a boss through all: as far as the body reaches (verify)
+            if span is not None:
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
@@ -1630,10 +1632,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             tool, keep = got
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
-            if body is None:       # nothing built to split yet: measured on Back Pannel.sldprt, where
-                # the split's body is only named later in the rebuild -- the design so far cannot
-                # name it, so the feature is picked in the rebuild like the other chosen ones
-                # instead of crashing the writer on `None + " (1)"`
+            if body is None:
+                # Defer the split until the rebuild names the target body.
                 d = pend_tail(out, nid)
                 skip(f.name, "a split: the body to split is named later in the rebuild")
                 d["pending"] = f.name
@@ -1802,6 +1802,10 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int) -> dict:
             pname = param_name(g["name"], "D1")
             params.append({"name": pname, "expr": ext["distance"], "model": True, "unit": "mm"})
             ext["distance"] = pname
+            if "distance2" in ext:
+                pname2 = param_name(g["name"], "D2")
+                params.append({"name": pname2, "expr": ext["distance2"], "model": True, "unit": "mm"})
+                ext["distance2"] = pname2
     params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.depth_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "sheetbase" and f.name in written]
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}

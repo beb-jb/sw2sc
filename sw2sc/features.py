@@ -187,6 +187,13 @@ class Sketch:
     used: bool = False                                # a later feature has taken its plane reference
     choice: int = 0                                   # which candidate plane the design uses
 
+    def ensure_implicit_origin(self) -> None:
+        uses_origin = any(0 in line for line in self.lines) or any(0 in arc for arc in self.arcs) or any(c == 0 for c, _ in self.circles)
+        if uses_origin and 0 not in self.points:
+            if not self.point_order:
+                self.point_order = list(self.points)
+            self.points[0] = (0.0, 0.0)
+
     def add_plane(self, plane, how: str, first: bool = False) -> None:
         if isinstance(plane, list):   # candidates (a face whose axes aren't stored)
             for one in (reversed(plane) if first else plane):
@@ -223,6 +230,8 @@ class Feature:
     through_all: bool = False    # an extrude with no distance in the file
     mid_plane: bool = False      # end type 6: the depth is the total distance about the sketch plane
     end_type: int | None = None  # moEndSpec_c type, when read
+    both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
+    depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
     radius_mm: float | None = None   # a fillet's radius, a chamfer's distance
@@ -284,6 +293,49 @@ def _triads(b: bytes, start: int, end: int):
 
 
 # --- the tree ---------------------------------------------------------------------------------
+def _depth_sides(b: bytes, recs: list, k: int, end: int) -> list:
+    """The sides of a two-direction extrude, read from its length parameters: each record of
+    feature-depth size keeps its depth twice - unsigned where _param_value reads it, and signed in
+    the band of bytes after it (ampoule's Extrusion2: D1 +0.01 and D2 -0.01 metres, its pins reach
+    y = +/-10 mm). Two distinct names whose signed echoes oppose are the both-ways signal: the file
+    stores one direction per record, with that direction's depth. Value equality is not the rule -
+    this part's two depths merely coincide (a thin extrude's D5 wall can equal its D1 depth, and a
+    sketch's own dimensions carry signed copies in the same band) - and the small integer sitting
+    at the band's start is the record's own number, not a side marker. Returns [(name, sign, mm)];
+    [] when the feature is one-directional or the echoes do not oppose."""
+    sides: dict = {}
+    for j in range(k + 1, len(recs)):
+        r = recs[j]
+        if r.offset >= end:
+            break
+        if r.cls != "moLengthParameter_c":
+            continue
+        s = _data_start(b, r)
+        nxt = j + 1
+        while nxt < len(recs) and recs[nxt].offset <= s:
+            nxt += 1
+        blob_end = min(recs[nxt].offset if nxt < len(recs) else len(b), len(b))
+        if blob_end - s < 500:      # a sketch's dimension records are far smaller than a depth's
+            continue
+        nm = _name(b, r)
+        v = _param_value(b, s)
+        if not nm or v is None or not 1e-7 < abs(v) < 100:
+            continue
+        sign = 0
+        for i in range(s + 64, min(s + 112, blob_end - 8)):
+            d = struct.unpack_from("<d", b, i)[0]
+            if d and abs(abs(d) - abs(v)) <= 1e-9 * abs(v):
+                sign = 1 if d > 0 else -1
+                break
+        if sign:
+            sides.setdefault(nm, (sign, abs(v) * 1000.0))
+    if len(sides) < 2:
+        return []
+    if len({sg for sg, _ in sides.values()}) != 2:   # both directions must be present
+        return []
+    return [(nm, sg, mm) for nm, (sg, mm) in sides.items()]
+
+
 def read(sw) -> list[Feature] | None:
     """The part's features in order, or None when the stream can't be numbered yet (files saved
     before 2015 carry on the numbering from another section; not settled).
@@ -331,6 +383,11 @@ def read(sw) -> list[Feature] | None:
         if nm:
             named.append((k, r, nm))
     named = _recover(b, named, kw)
+    # Shape-only plane recovery also sees sketch name tails. A sketch id cannot
+    # identify a reference plane. Leave its own embedded rotation available.
+    for _k, record, _nm in named:
+        if record.cls == SKETCH:
+            by_id.pop(_fid(b, record), None)
     # handle tags the numbering doesn't give, learned sketch by sketch (seeded from the whole file)
     learned: dict = _handle_tags_file(b, tags, recs)
     local = None         # the local bodies (an import's own), read when an import needs them
@@ -426,6 +483,14 @@ def read(sw) -> list[Feature] | None:
                 f.through_all = True
                 f.mid_plane = True
                 f.depth_mm = None
+            elif f.end_type in (None, 0) and f.depth_mm and not f.through_all:
+                # A blind end spec can also have a second blind depth (T06).
+                sides = _depth_sides(b, recs, k, end)
+                if f.end_type == 0 and {name for name, _, _ in sides} != {"D1", "D2"}:
+                    sides = []
+                if sides:
+                    f.both_ways = True
+                    f.depth_sides_mm = sides
             # a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             m = re.search(r'<Extrusion ([^>]*Name="%s"[^>/]*)>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
             d5 = re.search(r'<Dimension Name="D5">([^<]*)</Dimension>', m.group(2)) if m else None
@@ -730,10 +795,8 @@ def read(sw) -> list[Feature] | None:
     # fillet/draft/hole/rib/surface geometry from the answer; they are no longer called, and the
     # features that needed them are TBD until decoded from the records. The code is kept in
     # solidevidence.py for that genuine decode.
-    # an import whose body local_bodies didn't name (older files keep one unnamed Parasolid
-    # body and no FeatureBodies/LocalBodies stream, yet convert imports it — Body2.sldprt:
-    # volume 5704.1 through part_to_step): a tree with exactly one import and exactly one
-    # distinct unnamed source gets that body, the same one convert would import.
+    # Older files may have one unnamed Parasolid body and no local body stream.
+    # Only assign the source when both the import and its source are unique.
     imps = [f for f in out if f.kind == "import" and not f.import_body]
     if imps:
         from . import geometry

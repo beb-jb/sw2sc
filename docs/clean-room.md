@@ -261,3 +261,19 @@ Record each new finding here.
   feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
   features. The repeated-features list was the one reference not remapped; it is a fixed layout
   rule of the converter's own design JSON, not new file decoding.
+
+### Opposing boss depths in the public Ampoule issue
+
+In the decompressed feature stream, the final boss has two 621-byte length parameter
+payloads at decimal offsets 37744 and 39214. Both contain the little-endian double
+0.010 m at +28. At +89 the first stores +0.010 m and the second -0.010 m.
+The earlier single extrusion at 9746 has only one such depth. Its negative sign
+alone does not imply a two-sided extrusion. These offsets describe this sample only.
+A 20 mm symmetric total span puts the pins at Y = -10 and +10 mm. The saved
+solid confirms the result independently. Unequal sides cannot use this centered rule.
+
+The public T06 sample in issue #6 has a `moEndSpec_c` type 0 and two length
+parameter payloads at offsets 14917 and 16577. At +32 they contain 0.010 m and
+0.004 m. At +95 their signed copies are +0.010 m and -0.004 m. Writing the two
+distances puts the block between Y = -4 and +10 mm. The rebuilt solid passes
+two-way comparison against the saved solid. The offsets describe this sample only.

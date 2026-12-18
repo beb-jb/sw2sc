@@ -6,14 +6,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Fixed
-- The plugin's reader decodes `moBoss_c` as a boss, as the Python reader has since 0.19.0: a part
-  whose last boss is filed so now rebuilds in the plugin too (Python/Rust parity).
+- The plugin's reader decodes `moBoss_c` as a boss, matching the Python reader.
+- Write equal opposing boss depths as a symmetric total span and unequal blind depths as two distances (issues #6 and #12). Preserve separate construction axes when resolving repeated line handles, constrain origin distances to the fixed origin, and prevent sketch IDs from being mistaken for reference planes in Python. Correct the Python relation tolerance to 0.05 mm.
+- Resolve grouped horizontal and vertical lines independently in Rust and use the sketch's unresolved operands to rank curve-numbering shifts, matching the Python writer.
+- Preserve the implicit sketch origin when recovered construction lines reference it, preventing a missing-point panic.
+- Keep importer loss reports within SolidCraft's text and item limits, retaining full report entries in the report details when needed.
 
 ### Added
-- A part rebuilt from its feature tree keeps its colours (F-014): the saved body's colour and
-  each coloured face's are written as the design's appearances, a face found again by a point
-  inside the saved face (stepped in from the middle of its longest edge, left of the fin, back
-  onto the surface). Only for one body rebuilt as one body. Python and Rust.
+- A part rebuilt from its feature tree keeps its body and face colours when it is rebuilt as one body. Python and Rust.
+
 
 ## [0.19.0] - 2026-12-12
 
