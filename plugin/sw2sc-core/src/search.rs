@@ -309,39 +309,11 @@ impl Ctx<'_> {
         if !same(r.as_ref(), self.rf.as_ref()) {
             return false;
         }
-        // (and by its shape: the volumes the two leave of each other, where they can be measured;
-        // where they can't (more than one body, or no time left), the checks of each body's box
-        // and centre of mass above decide, as a face-by-face check refuses rebuilds SolidCraft
-        // splits or joins faces of differently)
-        let Some(volume) = self.rf.as_ref().and_then(|r| r.volume).filter(|v| *v != 0.0) else { return true };
-        let tolerance = REL * volume.abs().max(1.0);
+        // Totals and centres can agree for different solids. Require a geometric check after
+        // the metric filter, including for multiple bodies and when booleans are unavailable.
+        // The host can provide an inspection-only check through shape_matches.
         let reference = self.reference.clone();
-        // (where volume and centre of mass agree a hundred times closer than the tolerance, the
-        // rebuild is the solid: SolidCraft's difference of two solids that lie on each other can be
-        // wrong there, and a rebuild off by a feature moves the centre far more)
-        let exact = match (r.as_ref(), self.rf.as_ref()) {
-            (Some(a), Some(b)) => {
-                let size = b.lo.zip(b.hi).map_or(1.0, |(lo, hi)| (0..3).map(|k| hi[k] - lo[k]).fold(1.0, f64::max));
-                a.volume.zip(b.volume).is_some_and(|(x, y)| (x - y).abs() <= 1e-6 * y.abs().max(1.0))
-                    && a.com.zip(b.com).is_some_and(|(x, y)| (0..3).all(|k| (x[k] - y[k]).abs() <= 1e-5 * size))
-            }
-            _ => false,
-        };
-        if exact {
-            return true;
-        }
-        let extra = self.ev.difference_volume(d, &reference);
-        if extra.is_some_and(|v| v.abs() > tolerance) {
-            return false;
-        }
-        let missing = self.ev.difference_volume(&reference, d);
-        if missing.is_some_and(|v| v.abs() > tolerance) {
-            return false;
-        }
-        // (with neither measured and no body's box and centre to go by, never volume and area
-        // alone: the faces then)
-        let per_body = self.rf.as_ref().is_some_and(|r| !r.boxes.is_empty() && !r.coms.is_empty());
-        (extra.is_some() && missing.is_some()) || per_body || self.ev.shape_matches(&reference, d)
+        self.ev.shape_matches(&reference, d)
     }
 
     fn by_fname(&self, n: &str) -> Option<&Feature> {
@@ -4342,6 +4314,56 @@ mod rebuild_tests {
         let mut feats = vec![sk, boss];
         let (built, _) = rebuild(&mut feats, &json!({"features": []}), "Box", &mut RejectShape);
         assert!(built.is_none());
+    }
+
+    struct ShapeEvidence {
+        difference: Option<f64>,
+        shifted_face: bool,
+    }
+
+    impl Evaluator for ShapeEvidence {
+        fn evaluate(&mut self, _design: &Value) -> Option<Eval> {
+            Some(crate::verify::eval_from(&json!({
+                "total": {"volume_mm3": 1000.0, "area_mm2": 600.0},
+                "bodies": [{"name": "Body", "volume_mm3": 1000.0,
+                    "bbox": {"min": [0, 0, 0], "max": [10, 10, 10]},
+                    "center_of_mass": [5, 5, 5]}],
+                "timeline": []
+            })))
+        }
+        fn edges(&mut self, _design: &Value) -> Option<Value> { None }
+        fn faces(&mut self, design: &Value) -> Option<Value> {
+            let x = if self.shifted_face && design["id"] == "candidate" { 8 } else { 5 };
+            Some(json!([{"exact": true, "area": 100, "centroid": [x, 5, 0],
+                "plane_normal": [0, 0, 1]}]))
+        }
+        fn difference_volume(&mut self, _target: &Value, _tool: &Value) -> Option<f64> {
+            self.difference
+        }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    fn judge_shape_evidence(evidence: &mut ShapeEvidence) -> bool {
+        let reference = json!({"id": "reference"});
+        let rf = evidence.evaluate(&reference);
+        let mut feats = vec![];
+        let mut ctx = Ctx {
+            name: "test".into(), feats: &mut feats, planes: HashMap::new(),
+            constraints: true, ev: evidence, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
+            last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
+            unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
+            reference, ref_planes: None, missed: HashMap::new(), ref_edges: None,
+            solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
+        };
+        ctx.judge(&json!({"id": "candidate"}))
+    }
+
+    #[test]
+    fn judge_requires_geometric_evidence_even_when_all_metrics_match() {
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: true }));
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: Some(2.0), shifted_face: false }));
+        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.0), shifted_face: false }));
+        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: false }));
     }
 
     struct AcceptInspectedShape;

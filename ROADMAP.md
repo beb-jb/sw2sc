@@ -18,6 +18,7 @@ required checks.
 
 | Work | Result |
 |---|---|
+| Rebuild verification | Matching measurements now lead to a geometric check. Orthogonal hole placements and unavailable shape evidence are covered by regression tests. |
 | [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the supplied T02, T03 and T04 cases. |
 | [Issue #7](https://github.com/bobthecooldad/sw2sc/issues/7) | The supplied up-to-next cut rebuilds with a parallel end face. |
 | [Issue #8](https://github.com/bobthecooldad/sw2sc/issues/8) | The supplied thin cut rebuilds from its saved thickness. |

@@ -187,6 +187,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- Require geometric evidence before accepting a rebuilt solid. Matching volume,
+  area, bounds and centre of mass can hide different hole placements. Native
+  checks use two-way differences or exact face comparison when a difference
+  is unavailable, and the plugin checks faces on its read-only host.
 - Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
 - Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
 - Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).
