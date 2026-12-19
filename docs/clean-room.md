@@ -205,7 +205,7 @@ Record each new finding here.
   private dimensions or model data.
 
 
-- **Saved point order and external point records (B-030):** the general entity reader finds some
+- **Saved point order and external point records (B-037):** the general entity reader finds some
   points whose inline external classes put their coordinates beyond the legacy point scanner's
   fixed window. Merge those already-decoded points instead of inventing replacements, and retain
   the original record order when contour filtering removes unrelated points. Positional dimension
@@ -228,7 +228,7 @@ Record each new finding here.
   geometric checks. Multiple valid but different readings are ambiguous and are not written.
 
 
-- **Relation-defined reference lines and circles (B-033):** an unresolved `sgLLDist` line handle can
+- **Relation-defined reference lines and circles (B-039):** an unresolved `sgLLDist` line handle can
   be reconstructed only from saved incidence and orientation relations. At least two distinct
   collinear incidence points, or one incidence point plus a horizontal/vertical relation, are
   required; every `sgLLDist` using that reference must match exactly. When both handles are
@@ -256,7 +256,7 @@ Record each new finding here.
   converts, and three searches build a full feature tree where none did before; the matched
   dimension census and the native regression subset are unchanged.
 
-- **Placed-tree renumbering (B-031):** when a rebuilt tree is numbered after the part's own ids
+- **Placed-tree renumbering (B-038):** when a rebuilt tree is numbered after the part's own ids
   and placed in its component, every feature-to-feature reference follows the renumbering — the
   feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
   features. The repeated-features list was the one reference not remapped; it is a fixed layout

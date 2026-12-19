@@ -108,7 +108,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   raw handles. Operands stop after the first contiguous handle sequence. Classless parameters are
   accepted only from decoded operands and exact measures, including point, point-to-line and
   parallel-line dimensions. Arc-centre distances and unique saved line lengths are supported;
-  ambiguous alternatives remain rejected (B-028, B-030, B-031).
+  ambiguous alternatives remain rejected (B-028, B-037, B-031).
 - Saved sketch relations retain their primary `ID+1` reading whenever it validates. Direct and
   positional fallbacks are written only when exactly one reading satisfies the relation's geometric
   checks. Accepted relations rose from 519 to 824 in the matched 40-model census, with no model-level
