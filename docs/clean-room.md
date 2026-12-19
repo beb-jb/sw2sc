@@ -86,9 +86,13 @@ Record each new finding here.
 - **Sketch plane: in the sketch chain.** Each sketch's `moSketchChain_c` holds a plane record:
   class tag, `02 00`, 41 zero bytes, u32 **plane feature id** (−1 when the sketch isn't on a
   plane, e.g. on a face), u32 save stamp, then within about 120 bytes the sketch's **rotation**
-  as 9 doubles (rows: the sketch's x and y axes and its normal in model space), then 3 doubles
-  (offset, zero so far). A Front Plane sketch stores no rotation (the identity). Checked on all
-  three sample sets: plane name and rotation agree every time (Top: x→(1,0,0), y→(0,0,1),
+  as 9 doubles and 3 translation doubles. A Front Plane sketch stores no rotation (the identity).
+  A nonzero translation can represent the inverse transform's origin, computed as the negative
+  product of the recorded rotation rows and translation. Both readers retain the direct and
+  transposed frames and the inverse-translation alternatives for the rebuild check. A checked
+  public example required the inverse translation to align its second feature's 12 tagged planes.
+  Its complete rebuild remains unverified. For standard planes, three sample sets showed
+  agreement between plane name and rotation (Top: x→(1,0,0), y→(0,0,1),
   n→(0,−1,0); Right: (0,0,1), (0,1,0), (−1,0,0)). Feature ids come from each named record: the
   `FF FE FF` name, 7 zero bytes, a flag byte (0x40 or 0xC0), u16 id. The first plane record,
   before `moProfileFeature_c`, always says id 2 and is not the sketch's plane.
@@ -134,6 +138,11 @@ Record each new finding here.
   centre (first of six u16 at +20, the second being `FFFE`), are positions in the sketch's list of
   point records, not point ids. Checked on the A2773 bolt (hexagon + circle), connecting rod, figure 1.
   A point id can be written twice; the first record is the sketch's point.
+- **Coincident arc centres in closed profiles:** the point-handle reading and the curve records
+  can name different point IDs at the same location. When recovering a complete, closed set of
+  non-construction curve records, an arc with the same endpoints can match a handle arc whose
+  centre is within the sketch tolerance of the recorded centre. Distinct centres and incomplete
+  contours remain unresolved. The record IDs are retained in their own namespace.
 - **Fillet/chamfer edge groups with non-sequential own-face numbers:** each edge also has a group
   headed `04 00 00 00 00 02 00 00`, followed by four face references. The first is within 40 bytes
   after the 8-byte header; later references do not have fixed 20/24-byte spacing. Direct evidence:
@@ -210,6 +219,13 @@ Record each new finding here.
   has only one resolvable line and is not converted. No separation is inferred from line length or
   guessed from the model's appearance. No private dimensions or geometry are published.
 
+  A separate layout has two dimensions naming the same missing line. Each known line also has
+  a dimension to an independently recorded parallel line on the opposite side, at twice the
+  distance. When both pairs establish the same midline, the reader adds a construction reference
+  for the missing handle. It requires distinct distances, parallel geometry, matching saved
+  measures and no conflicting line record or relation. The midline is a geometric reference;
+  the original handle's identity is not established by this rule.
+
 
 - **Dimension handle tag range (B-028):** raw handle tags use the full high-bit range, not only
   `0x80` as their high byte. The dimension reader's byte-by-byte scanner incorrectly rejected tags
@@ -220,11 +236,16 @@ Record each new finding here.
   no reference line or axis is invented for it.
 
 
-- **Angular dimensions (`sgAnglDim`, B-028):** two distinct resolved line handles and an exact
-  directed angle match can become SolidCraft's angle constraint. Its constraint value is radians;
-  its model parameter uses degrees. Duplicate handles are collapsed. A different checked case has
-  an unresolved second line and is not converted. Synthetic tests use generated geometry, not
-  private dimensions or model data.
+- **Angular dimensions (`sgAnglDim`, B-028):** two distinct resolved line handles can become
+  SolidCraft's angle constraint when the saved angle matches their directions. Try both line orders
+  and the reversed ray supported by SolidCraft's `flip` field. Compare angles modulo a full turn.
+  Reject zero-length lines and unmatched values. The constraint value is radians and the model
+  parameter uses degrees. Two public sketches recovered four dimensions and solved with no movement
+  of their recorded points. A checked case with an unresolved second line remains unconverted.
+
+- **Offset partners (B-028, F-038):** two equal unsigned endpoint distances can also describe a
+  crossing line. Require the source and target to be parallel and accept only one matching source.
+  Multiple matching arcs or lines remain unresolved. A nonpositive or non-finite offset is rejected.
 
 
 - **Saved point order and external point records (B-037):** the general entity reader finds some
@@ -407,3 +428,180 @@ Volume, area and bounds can be identical for cuts on opposite sides of a
 part. Single-body centre of mass provides an additional rejection check and
 forms part of the search key. Final acceptance still requires two-way
 geometric differences or exact face evidence.
+
+### Named planes and spatial sketch handles
+
+Some feature streams lose class numbering while preserving the plane's named
+record. A UTF-16 name tag followed by seven zero bytes, a 0x40 or 0xC0 flag
+and a 16-bit id supplies a candidate. The name must end at that tail and be
+within the reader's bounded name window. A stored orthonormal frame supplies
+the placement when present. Sketch ids are excluded from the plane map. This
+recovery is used for the checked NIST layouts and remains subject to rebuild
+verification.
+
+In the checked public 3D sketches, point records carry model-space
+coordinates and `sgLineHandle` references. A line is retained only when its
+handle occurs at two distinct points and a segment record for that endpoint
+pair marks it as non-construction. Segment and point-handle numbering can
+differ. Conflicting flags, incomplete handles and other curves remain unresolved.
+The writer emits the verified lines as component-space wires, and the sketch
+stays partial until its other entities and path selections are decoded. One
+public example contains segment records with a centre and two equidistant ends.
+SolidCraft supports analytic 3D arcs, but the records' sweep orientation still
+needs verification before the reader can emit an arc. In the checked public
+example, two quarter-circle candidates have equal endpoint radii. One endpoint
+also meets a verified straight segment tangentially, while the other candidate
+has no such corroboration. Tangency alone does not establish the saved sweep
+direction for every arc.
+
+### Variable-fillet record evidence
+
+The public FTC 07 example lists an own face id followed by the two selected
+face references for each edge. The reader checks the complete id range before
+retaining the pairs. Each named radius also has a matching scalar and two
+equal model-space points in its record. The points are retained for analysis.
+Their association with an edge endpoint still needs verification against the
+rebuilt prefix, so the variable fillet remains pending.
+
+### Body move record candidates
+
+A rotation and translation can be preceded by a frame with a final coordinate
+of exactly 1.0. Both readers continue searching for a finite transform after
+such a candidate. A sole candidate is retained because a genuine translation can
+also end at one metre. Non-finite candidates are skipped. The checked corpus's
+previously decoded transforms remain unchanged. Selection counts and face
+references in body Move/Copy records have unresolved layouts and remain advisory.
+
+### Standalone imported bodies
+
+An older file can store its sole imported body in an unnamed partition. The
+reader can use that partition for a single import with no modeling operations
+elsewhere in the tree. A partition of a part with later operations contains the
+finished solid, so it cannot supply the imported body's original geometry.
+Named local bodies remain the source for imports followed by modeling operations.
+
+### Sketch relation and hole placement candidates
+
+Curve-handle numbering can drift within a sketch. The relation writer checks shifted
+readings against the saved geometric relation and ranks them using support from the
+other unresolved groups. Ambiguous readings remain unwritten. Python and Rust use
+the same shift window and tie ordering.
+
+Some hole placement sketches contain several flagged points and an additional
+origin. The rebuild search tries the recorded non-origin points as a candidate when
+multiple placements and higher point flags are present. The origin and earlier
+candidate sets remain available to the search. The reference geometry gate decides
+whether a candidate is accepted.
+
+### Inherited edges and sketch-frame searches
+
+A cut can name an edge through its own end and side even when the rebuilt edge
+lies on an earlier feature's side. When several recorded edges collapse onto
+the same rebuilt edge, the search checks the cut end, the earlier side and
+contacts with the recorded edges' vertices. It tries a bounded set of inherited
+edges and retains the ordinary candidates. The complete geometry check
+decides whether the selection is correct.
+
+A cut that leaves the prefix unchanged is rejected. When an extrude's class and
+name suggest different operations, the search tries a few changes to the latest
+sketch frames first, followed by the usual frame and the remaining individual,
+paired and Cartesian combinations. Arc-centre alternatives remain available.
+The final volume, area, box and geometry checks still apply.
+
+### Divided profiles and planar drafts
+
+For a straight-line sketch with internal dividing chords, the connected segment
+graph can identify a single exterior boundary. Crossings, overlapping segments,
+disconnected graphs and non-line curves exclude this candidate. The ordinary
+profile remains available and the full rebuild is checked.
+
+Some draft records name one end and side faces of an earlier extrude. The end
+can name a different earlier extrude. The reader checks the face wrappers and
+distinct side identifiers. The search considers a bounded number of perpendicular
+planar face selections on the rebuilt prefix, using each possible end and pull
+direction. When a named blind end has been consumed, its plane is calculated
+from the rebuilt sketch and depth. The ends of the side's own blind extrude are
+also tried for a mixed-source selection. Curved faces and selections spanning
+multiple side sources remain unresolved. The mixed-source example has a matching
+draft plane candidate, with the complete rebuild still under investigation.
+
+### Older dimension references
+
+Some older dimension records have two contiguous eight-byte references followed
+by a ten-byte flag trailer. The reader checks the trailer and corroborates the
+point records with the saved measure. A line handle also requires a unique
+parallel-line or point-to-line match. The checked public examples recovered 33
+point dimensions and 14 line dimensions without losing a previously delivered
+dimension. A circle dimension without a resolved handle can use a unique emitted
+circle or arc with the matching radius or diameter. Coincident copies count as
+one geometry, and distinct matching centres remain ambiguous.
+
+### Surface ends and conflicting extrude classes
+
+Some surface-end records name a face through `moSingleFaceRef_w` and
+`moFaceRef_c`. The remaining face identifiers vary across layouts. For explicit
+surface and offset ends, the rebuild also tries a bounded set of analytic curved
+faces of the body built so far. Offset candidates use the recorded distance in
+both directions. A full geometry comparison is required before accepting a result.
+The original face identifier still needs to be resolved across layouts.
+
+An extrude's stored class and feature name can suggest different operations.
+When both are present, the search tries the operation suggested by the name first
+and retains the class operation as a fallback. The recorded sketch and depth are
+unchanged. The final solid must pass the usual comparison.
+
+### End-face references with earlier class numbers
+
+In CTC 05's fillet records, one declared end-face class and one undeclared
+class both carry the end value `1` and a zero trailing word. The undeclared
+class is accepted as an end-face reference when all its occurrences match
+signatures of the declared end-face class in the same selection. A class
+with a different value or trailing word remains unclassified by this rule.
+Class numbers are local to the stream and are never used as fixed identifiers.
+
+### Planar Move Face selections
+
+An offset Move Face can contain a sequence of face wrappers. The first face
+reference in each wrapper names a face on an earlier extrusion. The remaining
+references describe neighbouring faces. The reader retains the source feature
+and distinct face number for each wrapper. Unsupported sources and incomplete
+wrappers remain unresolved.
+
+The rebuild search considers planar faces on the independently rebuilt prefix,
+grouped by their recorded source and face kind. Face and sketch-curve numbers
+only order the bounded candidates. Both offset directions are checked, and the
+finished solid must pass the normal geometry and dimension checks.
+
+The checked CTC 03 layouts also contain a direction specification and a line
+reference before the face wrappers. The line payload begins with a wrapper-shaped
+record of its own. Its reference belongs to the direction and is excluded from
+the selected faces. The same layouts name only one distance,
+so the number of dimensions alone cannot distinguish translation from offset.
+The reader recognizes the direction and line classes by name or their local
+class tags. The line's direction is still unresolved. The search tries axes
+parallel to selected plane normals when every selected plane is parallel or
+perpendicular to that axis. Perpendicular planes stay in place, and opposing
+normals or oblique planes are left unresolved for that candidate. The checked
+prefix then includes the reference's displaced planes, but the complete CTC 03
+solid has no verified match. Curved faces and general Move Face operations need
+further evidence. The public [Move Face help](https://help.solidworks.com/2026/english/SolidWorks/sldworks/hidd_dve_feat_move_face.htm?id=23.6.36.2.14)
+describes the distinction between translation and offset.
+
+Prefix evaluation omits later sketches. Those sketches are retained in pending
+designs for dimension reporting, but their solver results can prevent evaluation
+of an earlier solid.
+
+### Face frames with a different stored axis order
+
+Some face-plane records contain an orthonormal set of stored axes whose first
+axis is oblique to the face normal. Using that axis directly produces a
+non-orthonormal sketch frame, and a parallel axis makes the second direction
+degenerate. In these records the readers project the stored directions onto
+the face, discard projections too close to the normal, and retain both signs
+as candidates. The original frame order remains in use when the first axis
+is already in the face. The rebuilt solid determines which candidate fits.
+
+In the checked CTC 03 layout, the first projected frame places the sketch
+point on the reference cylinder axis. The earlier frame had an almost-zero
+second direction. This establishes the placement of that hole in the
+checked prefix. The complete CTC 03 rebuild still requires verification.

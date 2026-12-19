@@ -28,7 +28,7 @@ def py_feature(f):
     sk = None if s is None else {
         "name": s.name, "offset": s.offset, "end": s.end,
         "points": [[k, v[0], v[1]] for k, v in s.points.items()],
-        "lines": [list(x) for x in s.lines], "construction": sorted(s.construction),
+        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines, "construction": sorted(s.construction),
         "alt_centres": [[k, v[0], v[1]] for k, v in s.alt_centres.items()],
         "dropped": list(s.dropped), "point_flags": [[k, v] for k, v in s.point_flags.items()],
         "region": [list(x) for x in s.region], "chain": list(s.chain), "arcs": [list(a) for a in s.arcs],
@@ -50,7 +50,9 @@ def py_feature(f):
         "mirror_face": face(f.mirror_face), "mirror_planes": [frame(p) for p in f.mirror_planes],
         "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": [f.rib["origin"], f.rib["x"], f.rib["y"], f.rib["chain"]] if f.rib else None,
         "scale": list(f.scale) if f.scale else None,
-        "draft_deg": f.draft_deg, "move_mm": f.move_mm,
+        "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": [list(x) for x in f.move_selection], "move_mm": f.move_mm, "move_translation": f.move_translation,
+        "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids,
+        "variable_radius_points": f.variable_radius_points,
         "edges": [[face(a), face(b)] for a, b in f.edges], "edge_ends": [[face(a), face(b)] for a, b in f.edge_ends],
     }
 

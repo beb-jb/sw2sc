@@ -83,6 +83,33 @@ def next_spans(f, feats, choices, faces):
     return sorted(out, key=lambda item: item[1])
 
 
+def curved_face_points(f, faces):
+    """Candidate To Object picks on analytic curved faces of the rebuilt prefix.
+
+    A surface pick allows SolidCraft to trim the extrusion to that surface.
+    The caller still checks the full solid against the reference. Limit the
+    search to the explicit surface/offset end conditions and distinct picks.
+    """
+    if f.end_type not in (4, 5):
+        return []
+    points, seen = [], set()
+    for face in faces:
+        if face.get("surface_type") not in ("cylinder", "cone", "sphere", "torus"):
+            continue
+        p = face.get("point")
+        if not isinstance(p, (tuple, list)) or len(p) != 3 or not all(
+                isinstance(x, (float, int)) and math.isfinite(x) for x in p):
+            continue
+        key = tuple(round(x, 9) for x in p)
+        if key in seen:
+            continue
+        seen.add(key)
+        points.append(tuple(p))
+        if len(points) == 8:
+            break
+    return points
+
+
 def target_spans(f, feats, choices):
     """Possible positive axial spans for a named point or parallel plane."""
     if f.end_type not in (3, 4, 5) or not (f.end_plane or f.end_point):

@@ -4,19 +4,77 @@
 //! Python's generators become a recursive `step` that hands each complete design to a sink; the
 //! sink judges it and says whether to stop.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{json, Value};
 
 use crate::design::{self, design, Choices, Picks};
 use crate::features::planes::{cross, dot};
-use crate::features::Feature;
+use crate::features::{Feature, Sketch};
+
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
 use crate::verify::{fully_decoded, gap, same, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
 
 pub const MAX_TRIES: usize = 120;
+
+fn extrude_ops(f: &Feature, first: bool) -> Vec<Option<&'static str>> {
+    // A conflicting name may identify the intended operation. Keep the class as a fallback.
+    match (f.alt_kind.as_deref(), first) {
+        (Some("boss"), false) => vec![Some("join"), None],
+        (Some("cut"), false) => vec![Some("cut"), None],
+        _ => vec![None],
+    }
+}
+
+fn can_keep_unchanged_extrude(kind: &str, operation: Option<&str>) -> bool {
+    operation == Some("join") || (operation.is_none() && kind == "boss")
+}
+
+fn extrude_unchanged(before: f64, after: f64, kind: &str, operation: Option<&str>) -> bool {
+    // A small cut can matter in a large body. Check cuts at numerical precision.
+    let tolerance = if can_keep_unchanged_extrude(kind, operation) { SAME } else { 1e-10 };
+    (after - before).abs() <= tolerance * before.abs().max(1.0)
+}
+
+/// Candidate placements from distinct sketch points and their recorded flags.
+fn hole_point_sets(sk: &Sketch) -> Vec<BTreeSet<u32>> {
+    let mut ids: Vec<u32> = sk.points.keys().copied().collect();
+    ids.sort();
+    let mut uniq: Vec<((i64, i64), u32)> = Vec::new();
+    for pid in ids {
+        let (u, v) = sk.points[&pid];
+        let key = ((round(u, 9) * 1e9).round() as i64, (round(v, 9) * 1e9).round() as i64);
+        if !uniq.iter().any(|x| x.0 == key) { uniq.push((key, pid)); }
+    }
+    let keep: BTreeSet<u32> = uniq.iter().map(|x| x.1).collect();
+    let flag = |p: &u32| sk.point_flags.get(p).copied();
+    let recorded: BTreeSet<u32> = keep.iter().filter(|p| flag(p).unwrap_or(0) != 0).copied().collect();
+    let away: BTreeSet<u32> = recorded.iter().filter(|p| {
+        let (u, v) = sk.points[*p];
+        round(u, 9) != 0.0 || round(v, 9) != 0.0
+    }).copied().collect();
+    let mut candidates = Vec::new();
+    // Higher flags sometimes accompany an unflagged or flagged origin. Try the
+    // multiple recorded non-origin placements first and retain the other candidates.
+    if away.len() >= 2 && keep.iter().any(|p| flag(p).unwrap_or(0) > 2) {
+        candidates.push(away);
+    }
+    candidates.extend([
+        keep.iter().filter(|p| flag(p) == Some(2)).copied().collect(),
+        keep.iter().filter(|p| matches!(flag(p), Some(1) | Some(2))).copied().collect(),
+        keep.iter().filter(|p| flag(p) == Some(1)).copied().collect(),
+        keep.clone(),
+        // A sketch may also contain an unflagged origin. The rebuild checks this candidate.
+        recorded,
+    ]);
+    let mut sets = Vec::new();
+    for s in candidates {
+        if !s.is_empty() && !sets.contains(&s) { sets.push(s); }
+    }
+    sets
+}
 
 use crate::design::both_ways_spans;
 
@@ -35,7 +93,7 @@ pub struct Outcome {
     /// and what became of it (`feature (kind): why`).
     pub stuck: Option<String>,
     /// The feature SolidCraft refused most often as not supported yet, where the search built
-    /// whole designs but none matched (`feature (kind): refused n× (message)`): a way it may
+    /// whole designs but none matched (`feature (kind): refused nÃ— (message)`): a way it may
     /// have built that the part needs.
     pub refused: Option<String>,
 }
@@ -243,7 +301,11 @@ impl Ctx<'_> {
     }
 
     fn design(&mut self, choices: &Choices, picks: &Picks, upto: Option<&str>) -> Value {
-        let mut d = design(&self.name, self.feats, choices, &self.planes, self.constraints, picks, upto);
+        // A pending design includes later sketches for dimension reporting.
+        // Prefix evaluation must remain independent of their solver results.
+        let end = upto.and_then(|name| self.feats.iter().position(|f| f.name == name))
+            .map_or(self.feats.len(), |i| i + 1);
+        let mut d = design(&self.name, &mut self.feats[..end], choices, &self.planes, self.constraints, picks, upto);
         if let Some(o) = d.as_object_mut() {
             o.remove("pending");
         }
@@ -357,6 +419,50 @@ impl Iterator for Product {
     }
 }
 
+/// Try recent sketch frame changes before the full Cartesian product.
+fn plane_sets(orders: &[Vec<usize>]) -> impl Iterator<Item = Vec<usize>> {
+    let mut early = Vec::new();
+    let mut seen = HashSet::new();
+    let base: Option<Vec<usize>> = orders.iter().map(|o| o.first().copied()).collect();
+    if let Some(base) = base {
+        // The frame order already ranks the evidence. Try the best complete assignment first,
+        // then the next-ranked alternatives of recent sketches before less likely frames.
+        let changes: Vec<_> = orders.iter().enumerate().rev()
+            .flat_map(|(i, o)| o.iter().skip(1).map(move |&k| (i, k))).take(64).collect();
+        if seen.insert(base.clone()) { early.push(base.clone()); }
+        for &(i, k) in &changes {
+            let mut pc = base.clone(); pc[i] = k;
+            if seen.insert(pc.clone()) { early.push(pc); }
+        }
+        for (i, k, j, v) in changes.iter().enumerate().flat_map(|(a, &(i, k))| {
+            changes.iter().skip(a + 1).filter(move |&&(j, _)| i != j).map(move |&(j, v)| (i, k, j, v))
+        }).take(32) {
+            let mut pc = base.clone(); pc[i] = k; pc[j] = v;
+            if seen.insert(pc.clone()) { early.push(pc); }
+        }
+    }
+    let orders = orders.to_vec();
+    let product = Product::new(orders.iter().map(Vec::len).collect::<Vec<_>>());
+    early.into_iter().chain(product.map(move |pc| {
+        pc.iter().enumerate().map(|(j, &k)| orders[j][k]).collect::<Vec<_>>()
+    }).filter(move |pc| !seen.contains(pc)))
+}
+
+fn plane_source_rank(source: &str) -> usize {
+    // A preceding reference may belong to the previous feature.
+    usize::from(source.starts_with("plane reference before it:"))
+}
+
+fn plane_choices(orders: &[Vec<usize>], guided: bool) -> Box<dyn Iterator<Item = Vec<usize>>> {
+    if guided {
+        Box::new(plane_sets(orders))
+    } else {
+        let orders = orders.to_vec();
+        let product = Product::new(orders.iter().map(Vec::len).collect::<Vec<_>>());
+        Box::new(product.map(move |pc| pc.iter().enumerate().map(|(j, &k)| orders[j][k]).collect()))
+    }
+}
+
 /// The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with the
 /// part's own solid), or None; and how the search went.
 pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator) -> (Option<Value>, Outcome) {
@@ -394,6 +500,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
     let relax_first = ctx.feats.iter().any(|f| f.kind == "surfcut");
+    let conflicting_extrude = ctx.feats.iter().any(|f| ["boss", "cut"].contains(&f.kind.as_str()) && f.alt_kind.is_some());
     for solid in [false, true] {
         if solid {
             if !ctx.solid_wanted || ctx.out.gave_up.is_some() || ctx.ev.now() > ctx.deadline.get() {
@@ -401,6 +508,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
             }
             ctx.solid = true;
             ctx.out.timed_out = false;
+
             ctx.box_blocked = false;
         }
         for constraints in [true, false] {
@@ -408,19 +516,19 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
             ctx.constraints = constraints;
             if relax_first {
                 ctx.relax_box = true;
-                let found = search(&mut ctx);
+                let found = search(&mut ctx, false);
                 ctx.relax_box = false;
                 ctx.box_blocked = false;
                 if let Some(d) = found {
                     return (Some(sheet_again(&mut ctx, d)), ctx.out);
                 }
             }
-            if let Some(d) = search(&mut ctx) {
+                if let Some(d) = search(&mut ctx, conflicting_extrude && !relax_first) {
                 return (Some(sheet_again(&mut ctx, d)), ctx.out);
             }
             if ctx.box_blocked && !relax_first {
                 ctx.relax_box = true;
-                let found = search(&mut ctx);
+                let found = search(&mut ctx, false);
                 ctx.relax_box = false;
                 ctx.box_blocked = false;
                 if let Some(d) = found {
@@ -550,6 +658,7 @@ fn tab_shifts(ctx: &mut Ctx, prof: &str, k: usize) -> (usize, Vec<([f64; 2], usi
                 let moved = |p: &[f64; 3]| [0, 1, 2].map(|i| p[i] + d[i]);
                 let score = lines.iter().filter(|(a, b)| on_edge(&moved(a), &moved(b))).count();
                 cands.push((d, score));
+
             }
         }
     }
@@ -590,6 +699,12 @@ fn along_edges(sk: &crate::features::Sketch, plane: &crate::features::Frame, edg
         sum += most;
     }
     sum
+}
+
+/// Prefer frames that put more of the sketch's lines on edges of the reference solid.
+/// The score is used only to order candidates. The complete solid still needs verification.
+fn edge_alignment_rank(sk: &crate::features::Sketch, plane: &crate::features::Frame, edges: &[([f64; 3], [f64; 3], [f64; 3])]) -> i64 {
+    -(10.0 * along_edges(sk, plane, edges)).round() as i64
 }
 
 /// Which way a cut through all goes first, by the part's own solid: where the sketch's lines lie
@@ -747,7 +862,7 @@ fn refused_most(ctx: &Ctx) -> Option<String> {
         .filter_map(|f| {
             let (errs, _) = ctx.fails.get(&f.name)?;
             let (m, n) = errs.iter().filter(|(m, _)| m.contains("not supported yet")).max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone())))?;
-            Some((*n, format!("{} ({}): refused {n}× ({m})", f.name, f.kind)))
+            Some((*n, format!("{} ({}): refused {n}Ã— ({m})", f.name, f.kind)))
         })
         .max_by_key(|(n, _)| *n)
         .map(|(_, s)| s)
@@ -761,9 +876,9 @@ fn stuck_at(ctx: &Ctx) -> Option<String> {
     let (errs, built) = ctx.fails.get(&f.name).cloned().unwrap_or_default();
     let top = errs.iter().max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone()))).map(|(m, n)| (m.clone(), *n));
     let why = match top {
-        Some((m, n)) if built == 0 => format!("never builds ({n}×: {m})"),
-        Some((m, n)) => format!("builds {built}×, but never as the part (refused {n}×: {m})"),
-        None if built > 0 => format!("builds {built}×, but never as the part (outside its box, or too much or too little material for what follows)"),
+        Some((m, n)) if built == 0 => format!("never builds ({n}Ã—: {m})"),
+        Some((m, n)) => format!("builds {built}Ã—, but never as the part (refused {n}Ã—: {m})"),
+        None if built > 0 => format!("builds {built}Ã—, but never as the part (outside its box, or too much or too little material for what follows)"),
         None => "never tried".to_string(),
     };
     Some(format!("{} ({}): {}", f.name, f.kind, why))
@@ -771,7 +886,7 @@ fn stuck_at(ctx: &Ctx) -> Option<String> {
 
 /// Try the candidates the file leaves open (sketch planes, revolve axes and sides, extrude
 /// directions); the first design whose rebuild matches, or None.
-fn search(ctx: &mut Ctx) -> Option<Value> {
+fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
     let extr: Vec<String> = ctx.feats.iter().filter(|f| f.kind == "boss" || f.kind == "cut").map(|f| f.name.clone()).collect();
     let revs: Vec<String> = ctx.feats.iter().filter(|f| f.kind == "revolve" || f.kind == "revcut").map(|f| f.name.clone()).collect();
     let sk_list: Vec<(String, usize, Vec<usize>)> = ctx
@@ -822,7 +937,7 @@ fn search(ctx: &mut Ctx) -> Option<Value> {
     // each sketch's planes, those that put its points inside the part's box first (a sketch on a
     // face of the part lies on the part; a cut's outline may reach past it, so it only orders)
     let rbox = ctx.rf.as_ref().and_then(|r| r.lo.zip(r.hi));
-    if ctx.feats.iter().any(|f| f.kind == "sheettab") {
+    if ctx.feats.iter().any(|f| f.kind == "sheettab" || f.sketch.as_ref().is_some_and(|s| s.planes.len() > 1 && !s.lines.is_empty())) {
         load_ref_edges(ctx);
     }
     let plane_orders: Vec<Vec<usize>> = sk_list
@@ -943,16 +1058,23 @@ fn search(ctx: &mut Ctx) -> Option<Value> {
                 face(k) && 4 * outside(k).0 <= pts.len() && (0..*n).any(|j| !is_turned(j) && sk.planes.get(j).is_some_and(|(_, h)| h == base) && outside(j).0 == pts.len())
             };
             let turned = |k: usize| is_turned(k) && !beside && !face_turned(k);
-            ks.sort_by_cached_key(|k| (turned(*k), on_fold(*k), outside(*k), off_edges(*k), off_face(*k))); // stable
+            let aligned = |k: usize| match (sk.planes.get(k), &ctx.ref_edges) {
+                (Some((p, _)), Some(e)) if !tab && !hole_sketch => edge_alignment_rank(sk, p, e),
+                _ => 0,
+            };
+            ks.sort_by_cached_key(|k| (turned(*k), on_fold(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+                if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
         .collect();
-    let plane_sets = Product::new(sk_list.iter().map(|s| s.1).collect()).map(|pc| pc.iter().enumerate().map(|(j, k)| plane_orders[j][*k]).collect::<Vec<usize>>());
+    let plane_sets = plane_choices(&plane_orders, guided);
     let rev_sizes: Vec<usize> = rev_opts.iter().map(|o| o.len()).collect();
+
     // built in sequence, each extrude's direction is chosen as it is built: one set is enough
     let dir_sets: Vec<Vec<usize>> = if seq { vec![vec![0; extr.len()]] } else { Product::new(vec![3; extr.len()]).collect() };
     for pc in plane_sets {
         let pc = &pc;
+
         for ac in &arc_opts {
             for rc in Product::new(rev_sizes.clone()) {
                 let rc = &rc;
@@ -1045,6 +1167,19 @@ fn outside_loops(sk: &crate::features::Sketch, plane: &crate::features::Frame, r
 }
 
 /// How far (mm) the loops of a sketch reach past the part's box at most (0 inside it).
+/// Try the recorded short arcs before the alternative long sweeps. The caller may further
+/// demote a sweep that extends beyond the reference's box.
+fn arc_orders(short: &[usize]) -> Vec<Option<Vec<usize>>> {
+    let mut out = vec![None];
+    if !short.is_empty() {
+        out.push(Some(short.to_vec()));
+        if (2..=4).contains(&short.len()) {
+            out.extend(short.iter().map(|n| Some(vec![*n])));
+        }
+    }
+    out
+}
+
 fn past_box(sk: &crate::features::Sketch, plane: &crate::features::Frame, rf: Option<&Eval>) -> f64 {
     let Some((rlo, rhi)) = rf.and_then(|rf| Some((rf.lo?, rf.hi?))) else { return 0.0 };
     let ([ax, ay, _n], t) = *plane;
@@ -1309,7 +1444,7 @@ fn base_setbacks(bases: &Value, s: [f64; 3], e: [f64; 3]) -> Option<(f64, f64)> 
 /// Which ends of this edge meet a round (SolidCraft runs a flange on such an edge on past the
 /// round to the sharp corner the edge would make with the next straight one; SolidWorks' ends at
 /// the round): for its start and end, the round that meets it on the same sheet face, as far as
-/// its tangent reaches past the edge's end (r·tan(φ/2)), 0 where none does; None where neither
+/// its tangent reaches past the edge's end (rÂ·tan(Ï†/2)), 0 where none does; None where neither
 /// end meets a round.
 fn edge_setbacks(ctx: &mut Ctx, d: &Value, edge: &str) -> Option<(f64, f64)> {
     let all = ctx.ev.edges(d)?.as_array().cloned()?;
@@ -1796,6 +1931,201 @@ fn rip_faces(d: &Value, faces: &[Value], edges: &[Value], rips: &[String]) -> Va
     Value::Array(out)
 }
 
+/// Planes of a blind extrude, including an end no longer on the body.
+fn extrude_end_planes(feature: &Value, prefix: &Value) -> Vec<Value> {
+    let extent = &feature["extent"];
+    let direction = extent["direction"].as_str().unwrap_or("");
+    if feature["type"] != "extrude" || extent["convention"] != "total_distance"
+        || extent["through_all"] == true || extent.get("to").is_some()
+        || extent.get("distance2").is_some() || extent.get("start_offset").is_some()
+        || !matches!(direction, "positive" | "negative" | "symmetric") { return vec![]; }
+    let Some(sketch) = prefix["features"].as_array().and_then(|a| a.iter().find(|x|
+        x["id"] == feature["sketch"] && x["type"] == "sketch")) else { return vec![] };
+    let plane = &sketch["plane"]["plane"];
+    let valid = |v: &Value| v.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)));
+    if !["origin", "x_dir", "y_dir"].iter().all(|k| valid(&plane[k])) { return vec![]; }
+    let expr = &extent["distance"];
+    let param = prefix["params"].as_array().and_then(|a| a.iter().find(|p| p["name"] == *expr))
+        .map_or(expr, |p| &p["expr"]);
+    let Some(distance) = param.as_f64().or_else(|| param.as_str()?.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0) else { return vec![] };
+    let (o, x, y) = (v3(&plane["origin"]), v3(&plane["x_dir"]), v3(&plane["y_dir"]));
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| a[i]*b[i]).sum::<f64>();
+    if (dot(x, x) - 1.0).abs() > 1e-6 || (dot(y, y) - 1.0).abs() > 1e-6 || dot(x, y).abs() > 1e-6 { return vec![]; }
+    let n = [x[1]*y[2] - x[2]*y[1], x[2]*y[0] - x[0]*y[2], x[0]*y[1] - x[1]*y[0]];
+    let offsets = if direction == "symmetric" { [-distance/2.0, distance/2.0] }
+        else { [0.0, if direction == "positive" { distance } else { -distance }] };
+    offsets.iter().map(|t| json!({"point": [o[0]+t*n[0], o[1]+t*n[1], o[2]+t*n[2]], "plane_normal": n})).collect()
+}
+
+/// Candidate planar draft faces on the independently rebuilt prefix.
+fn planar_draft_candidates(f: &Feature, feats: &[Feature], prefix: &Value, faces: &[Value]) -> Vec<Value> {
+    let Some((source, count, neutral)) = f.draft_selection else { return vec![] };
+    let Some(original) = feats.iter().find(|x| x.fid == source) else { return vec![] };
+    let Some(neutral_original) = feats.iter().find(|x| x.fid == neutral) else { return vec![] };
+    let Some(id) = prefix["features"].as_array().and_then(|a| a.iter().find(|x| x["name"] == original.name))
+        .and_then(|x| x["id"].as_i64()) else { return vec![] };
+    let stem = format!("F{id}:");
+    let Some(neutral_id) = prefix["features"].as_array().and_then(|a| a.iter().find(|x| x["name"] == neutral_original.name))
+        .and_then(|x| x["id"].as_i64()) else { return vec![] };
+    let neutral_stem = format!("F{neutral_id}:");
+    let sides: Vec<&Value> = faces.iter().filter(|x| x["name"].as_str().is_some_and(|s| s.starts_with(&(stem.clone() + "side:")))
+        && x["plane_normal"].as_array().is_some_and(|a| a.len() == 3)
+        && x["point"].as_array().is_some_and(|a| a.len() == 3)).collect();
+    let mut ends: Vec<Value> = faces.iter().filter(|x| x["name"].as_str().and_then(|s| s.strip_prefix(&neutral_stem))
+        .is_some_and(|s| matches!(s.split(':').next(), Some("start" | "top" | "bottom" | "end")))).cloned().collect();
+    if ends.is_empty() {
+        if let Some(feature) = prefix["features"].as_array().and_then(|a| a.iter().find(|x| x["id"] == neutral_id)) {
+            ends = extrude_end_planes(feature, prefix);
+        }
+        // The consumed neutral face can be inherited from the side's extrusion.
+        // Try its independently rebuilt ends as well as the named source's ends.
+        if !ends.is_empty() && source != neutral {
+            if let Some(feature) = prefix["features"].as_array().and_then(|a| a.iter().find(|x| x["id"] == id)) {
+                let mut adjacent = extrude_end_planes(feature, prefix);
+                let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k]*b[k]).sum::<f64>();
+                ends.retain(|e| !adjacent.iter().any(|a| {
+                    let (n, m, p, q) = (v3(&e["plane_normal"]), v3(&a["plane_normal"]), v3(&e["point"]), v3(&a["point"]));
+                    (dot(n, m).abs() - 1.0).abs() < 1e-6
+                        && dot([p[0]-q[0], p[1]-q[1], p[2]-q[2]], n).abs() < 1e-6
+                }));
+                adjacent.extend(ends);
+                ends = adjacent;
+            }
+        }
+    }
+    if count == 0 || count > sides.len() || ends.is_empty() { return vec![]; }
+    fn groups<'a>(sides: &[&'a Value], count: usize, at: usize, cur: &mut Vec<&'a Value>, out: &mut Vec<Vec<&'a Value>>) {
+        if out.len() > 8 { return; }
+        if cur.len() == count { out.push(cur.clone()); return; }
+        for i in at..sides.len() {
+            cur.push(sides[i]);
+            groups(sides, count, i + 1, cur, out);
+            cur.pop();
+            if out.len() > 8 { return; }
+        }
+    }
+    let mut selections = Vec::new();
+    groups(&sides, count, 0, &mut Vec::new(), &mut selections);
+    if selections.len() > 8 { return vec![]; }
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
+    let mut out = Vec::new();
+    for group in selections {
+        for end in &ends {
+            if !end["plane_normal"].as_array().is_some_and(|a| a.len() == 3) || !end["point"].as_array().is_some_and(|a| a.len() == 3) { continue; }
+            let n = v3(&end["plane_normal"]);
+            if (dot(n, n) - 1.0).abs() > 1e-6 || group.iter().any(|x| dot(n, v3(&x["plane_normal"])).abs() > 1e-6) { continue; }
+            for sign in [1.0, -1.0] {
+                let pull = n.map(|v| sign * v);
+                out.push(json!([group.iter().map(|x| &x["point"]).collect::<Vec<_>>(), end["point"], pull]));
+            }
+        }
+    }
+    out
+}
+
+/// A translation along a selected plane leaves that plane unchanged. Try
+/// orthogonal axes and offset only the parallel planes. The full solid check
+/// decides whether a candidate represents the recorded direction.
+fn translation_offsets(selected: &[&Value]) -> Vec<Value> {
+    let mut normals = Vec::new();
+    for face in selected {
+        let Some(a) = face["plane_normal"].as_array().filter(|a| a.len() == 3) else { return vec![]; };
+        let (Some(x), Some(y), Some(z)) = (a[0].as_f64(), a[1].as_f64(), a[2].as_f64()) else { return vec![]; };
+        let n = [x, y, z];
+        if !n.iter().all(|v| v.is_finite()) || (n.iter().map(|v| v*v).sum::<f64>() - 1.0).abs() > 1e-6 { return vec![]; }
+        normals.push(n);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for axis in &normals {
+        let dots: Vec<f64> = normals.iter().map(|n| (0..3).map(|k| axis[k] * n[k]).sum()).collect();
+        if dots.iter().any(|d| d.abs().min((d.abs() - 1.0).abs()) > 1e-6) { continue; }
+        let positive = dots.iter().any(|d| *d > 0.5);
+        let negative = dots.iter().any(|d| *d < -0.5);
+        if positive == negative { continue; }
+        let points: Vec<Value> = selected.iter().zip(&dots).filter(|(_, d)| d.abs() > 0.5)
+            .map(|(f, _)| f["point"].clone()).collect();
+        if seen.insert(json!(points).to_string()) {
+            out.push(json!([points, 1]));
+            out.push(json!([points, -1]));
+        }
+    }
+    out
+}
+
+/// Planar candidates, grouped by the recorded source and face kind.
+fn move_face_candidates(f: &Feature, feats: &[Feature], prefix: &Value, faces: &[Value]) -> Vec<Value> {
+    if f.move_selection.is_empty() { return vec![]; }
+    let Some(built) = prefix["features"].as_array() else { return vec![]; };
+    let mut groups = BTreeMap::new();
+    for &(fid, number, end) in &f.move_selection {
+        let Some(source) = feats.iter().find(|x| x.fid == fid) else { return vec![]; };
+        let Some(id) = built.iter().find(|x| x["name"] == source.name).and_then(|x| x["id"].as_i64()) else { return vec![]; };
+        groups.entry((id, end)).or_insert_with(Vec::new).push(number);
+    }
+    fn combinations<'a>(available: &[&'a Value], count: usize, at: usize, current: &mut Vec<&'a Value>, out: &mut Vec<Vec<&'a Value>>) {
+        if out.len() > 512 { return; }
+        if current.len() == count { out.push(current.clone()); return; }
+        if available.len().saturating_sub(at) < count - current.len() { return; }
+        for i in at..available.len() {
+            current.push(available[i]);
+            combinations(available, count, i + 1, current, out);
+            current.pop();
+            if out.len() > 512 { return; }
+        }
+    }
+    let mut selections: Vec<Vec<&Value>> = vec![vec![]];
+    for ((id, end), mut numbers) in groups {
+        let count = numbers.len();
+        let stem = format!("F{id}:");
+        let mut available: Vec<_> = faces.iter().filter(|face| {
+            let kind = face["name"].as_str().and_then(|s| s.strip_prefix(&stem))
+                .map(|s| s.split(':').next().unwrap_or("").split('#').next().unwrap_or(""));
+            let correct = if end { matches!(kind, Some("start" | "top" | "bottom" | "end")) }
+                else { kind == Some("side") };
+            correct && face["plane_normal"].as_array().is_some_and(|a| a.len() == 3)
+                && face["point"].as_array().is_some_and(|a| a.len() == 3)
+        }).collect();
+        available.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        if count > available.len() { return vec![]; }
+        let mut choices = Vec::new();
+        combinations(&available, count, 0, &mut Vec::new(), &mut choices);
+        if selections.len().saturating_mul(choices.len()) > 512 { return vec![]; }
+        if !end {
+            numbers.sort_unstable();
+            choices.sort_by_key(|group| {
+                let mut ids: Vec<u32> = group.iter().map(|face| {
+                    let name = face["name"].as_str().unwrap_or("");
+                    let curve = name.split(":side:").nth(1).unwrap_or("");
+                    let digits: String = curve.chars().skip_while(|c| c.is_ascii_alphabetic()).take_while(|c| c.is_ascii_digit()).collect();
+                    digits.parse().unwrap_or(0)
+                }).collect();
+                ids.sort_unstable();
+                ids.iter().zip(&numbers).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>()
+            });
+        }
+        selections = selections.iter().flat_map(|a| choices.iter().map(move |b| {
+            a.iter().chain(b.iter()).copied().collect()
+        })).collect();
+    }
+    if f.move_translation {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for selected in selections {
+            for candidate in translation_offsets(&selected) {
+                if seen.insert(candidate.to_string()) { out.push(candidate); }
+                if out.len() >= 1024 { return out; }
+            }
+        }
+        return out;
+    }
+    selections.into_iter().flat_map(|selected| {
+        let points: Vec<_> = selected.iter().map(|v| &v["point"]).collect();
+        [json!([points, 1]), json!([points, -1])]
+    }).collect()
+}
+
 /// (kind, design id) of the face SolidWorks names for a mirror or shell, when its feature is in
 /// the design.
 fn want_face(ctx: &Ctx, f: &Feature, d: &Value) -> Option<(&'static str, Option<i64>)> {
@@ -1840,12 +2170,12 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         if !(f.kind == "boss" || f.kind == "cut") || design::open_chain_ends(sk).is_some() {
             return None;
         }
-        let mut area = 0.0;
-        for (_ids, poly) in design::loops(sk) {
+        let loop_area = |loops: Vec<(Vec<String>, design::Poly)>| -> f64 { loops.into_iter().map(|(_ids, poly)| {
             let n = poly.len();
-            let a: f64 = (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>().abs() / 2.0;
-            area += a * 1e6;
-        }
+            (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>().abs() * 0.5e6
+        }).sum() };
+        // An exterior at a junction can be larger than the ordinary loops.
+        let mut area = loop_area(design::loops(sk)).max(loop_area(design::outer_line_loops(sk).unwrap_or_default()));
         let p = &sk.points;
         area += sk.arcs.iter().map(|(a, _b, c)| PI * ((p[a].0 - p[c].0).hypot(p[a].1 - p[c].1) * 1000.0).powi(2) / 2.0).sum::<f64>();
         area += sk.circles.iter().map(|(_c, r)| PI * (r * 1000.0).powi(2)).sum::<f64>();
@@ -2451,12 +2781,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
             let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&x.kind.as_str()))
                 && !ctx.feats[..at].iter().any(|x| x.kind == "import");
-            let mut ops: Vec<Option<&str>> = vec![None];
-            if let Some(alt) = f.alt_kind.as_deref() {
-                if !first {
-                    ops.push(Some(if alt == "boss" { "join" } else { "cut" }));
-                }
-            }
+            let ops = extrude_ops(&f, first);
             if f.from_face {
                 // its sketch has no curves of its own (model edges it selects): an extrude of a face
                 // of the body so far, each flat one tried, both ways (see the Python)
@@ -2479,8 +2804,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             }
                             let r = r.unwrap();
                             if let Some(vol) = vol {
-                                if (r.volume.unwrap_or(0.0) - vol).abs() <= SAME * vol.max(1.0) {
-                                    if unchanged.is_none() {
+                                if extrude_unchanged(vol, r.volume.unwrap_or(0.0), &f.kind, *op) {
+                                    if unchanged.is_none() && can_keep_unchanged_extrude(&f.kind, *op) {
                                         unchanged = Some((c2.clone(), p2.clone(), r.volume));
                                     }
                                     continue;
@@ -2519,6 +2844,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 let d0 = ctx.design(choices, picks, None);
                 let faces = ctx.body_faces(&d0);
                 tos.extend(faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| Some(x["point"].clone())));
+                tos.extend(crate::features::endrefs::curved_face_points(&f, &faces).into_iter().map(Some));
             }
             // a boss through all reaches as far as the body does: the distance from its sketch
             // plane to the body's box
@@ -2631,7 +2957,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             // either side
             let open_sk = f.profile.clone().unwrap_or_default();
             let open_chain = f.kind == "cut" && ctx.by_fname(&open_sk).and_then(|x| x.sketch.as_ref()).is_some_and(|sk| design::open_chain_ends(sk).is_some());
-            // (±2: its ends carried on along the line through them, not along the chain)
+            // (Â±2: its ends carried on along the line through them, not along the chain)
             let opens: Vec<Option<f64>> = if open_chain { vec![Some(1.0), Some(-1.0), Some(2.0), Some(-2.0)] } else { vec![None] };
             // arcs whose way round the file doesn't settle (no line along them at either end): all
             // of them the long way first, then the shorter way, then each alone the long way (a
@@ -2640,12 +2966,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             // shorter one goes last (a boss can't stick out, and a cut so drawn is mostly a
             // pocket the arc closes on the inside)
             let short = ctx.by_fname(&open_sk).and_then(|x| x.sketch.as_ref()).map(design::short_arcs).unwrap_or_default();
-            let mut longs: Vec<Option<Vec<usize>>> = vec![None];
+            let mut longs = arc_orders(&short);
             if !short.is_empty() {
-                longs.insert(0, Some(short.clone()));
-                if short.len() > 1 && short.len() <= 4 {
-                    longs.extend(short.iter().map(|n| Some(vec![*n])));
-                }
                 let sk_f = ctx.by_fname(&open_sk).cloned();
                 let past = |l: &Option<Vec<usize>>| -> f64 {
                     let Some(sk_f) = sk_f.as_ref() else { return 0.0 };
@@ -2710,6 +3032,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                 for st in std::iter::once(None).chain(starts.iter().map(|s| Some(*s))) {
                                     for dr in &drops {
                                         if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {
+
                                             continue;
                                         }
                                         attempts.push((*side, *open, long.clone(), to.clone(), *op, opt, sp, st, dr.clone()));
@@ -2907,7 +3230,12 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let (lo, hi) = r0.as_ref().map_or((None, None), |r| (r.lo, r.hi));
             let v0 = r0.as_ref().and_then(|r| r.volume);
             let mut seen: Vec<GeoKey> = Vec::new();
-            for opt in face_moves(&f, &flat, lo, hi).into_iter().take(8) {
+            let options = if f.move_selection.is_empty() {
+                face_moves(&f, &flat, lo, hi)
+            } else {
+                move_face_candidates(&f, ctx.feats, &d0, &flat)
+            };
+            for opt in options.into_iter().take(8) {
                 let p2 = picks.with(&format!("{}:{}", f.kind, f.name), opt);
                 let (_d, r) = ctx.prefix(choices, &p2, &f.name);
                 if !ok_at(ctx, sh, &r, i) {
@@ -2934,6 +3262,17 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             false
         }
         "draft" => {
+            if f.draft_selection.is_some() {
+                let (prefix, _) = ctx.prefix(choices, picks, &f.name);
+                let faces = ctx.body_faces(&prefix);
+                let mut seen = Vec::new();
+                for opt in planar_draft_candidates(&f, ctx.feats, &prefix, &faces) {
+                    let p2 = picks.with(&format!("draft:{}", f.name), opt);
+                    if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                        return true;
+                    }
+                }
+            }
             // a draft of one face: each flat face of the body so far that meets another flat face
             // at a right angle, tilted about where they meet (the other its neutral plane), pulled
             // either way along the neutral face's normal; first the faces square to the largest
@@ -3335,6 +3674,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 // a line on no face of the sheet (the sketch on another plane) is so every way
                 let (_d, r0) = ctx.prefix(choices, &picks.with(&format!("fold:{}", f.name), options[0].clone()), &f.name);
                 if r0.as_ref().is_none_or(|e| e.errors.iter().any(|m| m.contains("must lie on a flat face"))) {
+
                     continue;
                 }
                 // (a wall folded up or down shares the same sides where its height is cut later:
@@ -3886,7 +4226,13 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let flagged = |p: &&(u32, Option<u8>)| p.1.is_some_and(|f| f != 0);
             let stands = |ps: &[(u32, Option<u8>)]| ps.iter().filter(flagged).find(|p| !ends.contains(&p.0)).or_else(|| ps.iter().find(flagged)).map_or(ps[0].0, |p| p.0);
             let with = |want: &[u8]| uniq.iter().filter(|x| x.1.iter().any(|(_, f)| f.is_some_and(|f| want.contains(&f)))).map(|x| stands(&x.1)).collect::<BTreeSet<_>>();
-            let cands = [with(&[2]), with(&[1, 2]), with(&[1]), keep.clone()];
+            // Start with the recorded placements, including points whose flags exceed 2.
+            // A single flagged point can otherwise lead the search through a complete tree
+            // of partial hole sets before it tries the full placement set.
+            let mut cands = hole_point_sets(&sk);
+            for candidate in [with(&[2]), with(&[1, 2]), with(&[1]), keep.clone()] {
+                if !cands.contains(&candidate) { cands.push(candidate); }
+            }
             let mut sets: Vec<BTreeSet<u32>> = Vec::new();
             for (k, s) in cands.iter().enumerate() {
                 if !s.is_empty() && !cands[..k].contains(s) {
@@ -3905,6 +4251,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
+
             for s in &sets {
                 for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
                     combos.push((a, c, s.clone(), None));
@@ -4263,7 +4610,126 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
 #[cfg(test)]
 mod rebuild_tests {
     use super::*;
-    use crate::features::Sketch;
+
+    #[test]
+    fn move_face_candidates_require_recorded_sources_and_planar_faces() {
+        let mut boss = Feature::new("boss", "Boss", 0, "moExtrusion_c"); boss.fid = 8;
+        let mut cut = Feature::new("cut", "Cut", 0, "moICE_c"); cut.fid = 9;
+        let mut moved = Feature::new("moveface", "Move", 1, "moMoveFace_c");
+        moved.move_selection = vec![(8, 11, false), (9, 10, false), (9, 14, false)];
+        let prefix = json!({"features": [{"id": 2, "name": "Boss"}, {"id": 4, "name": "Cut"}]});
+        let mut faces = vec![
+            json!({"name":"F2:side:l1", "point":[2,1,0], "plane_normal":[1,0,0]}),
+            json!({"name":"F4:side:l1", "point":[4,1,0], "plane_normal":[1,0,0]}),
+            json!({"name":"F4:side:l2", "point":[4,2,0], "plane_normal":[1,0,0]}),
+            json!({"name":"F4:top", "point":[0,0,1], "plane_normal":[0,0,1]}),
+        ];
+        let candidates = move_face_candidates(&moved, &[boss.clone(), cut.clone()], &prefix, &faces);
+        assert_eq!(candidates, vec![json!([[[2,1,0],[4,1,0],[4,2,0]],1]),
+                                    json!([[[2,1,0],[4,1,0],[4,2,0]],-1])]);
+        faces[2]["plane_normal"] = Value::Null;
+        assert!(move_face_candidates(&moved, &[boss, cut], &prefix, &faces).is_empty());
+    }
+
+    #[test]
+    fn move_translation_leaves_tangent_planes_unchanged() {
+        let mut boss = Feature::new("boss", "Boss", 0, "moExtrusion_c"); boss.fid = 8;
+        let mut cut = Feature::new("cut", "Cut", 0, "moICE_c"); cut.fid = 9;
+        let mut moved = Feature::new("moveface", "Move", 1, "moMoveFace_c");
+        moved.move_selection = vec![(8, 11, false), (9, 10, false), (9, 14, false)];
+        moved.move_translation = true;
+        let prefix = json!({"features": [{"id": 2, "name": "Boss"}, {"id": 4, "name": "Cut"}]});
+        let mut faces = vec![
+            json!({"name":"F2:side:l1", "point":[1,0,0], "plane_normal":[1,0,0]}),
+            json!({"name":"F4:side:l1", "point":[0,0,1], "plane_normal":[0,0,1]}),
+            json!({"name":"F4:side:l2", "point":[0,1,1], "plane_normal":[0,0,1]}),
+        ];
+        let sources = [boss, cut];
+        let candidates = move_face_candidates(&moved, &sources, &prefix, &faces);
+        assert!(candidates.contains(&json!([[[0,0,1],[0,1,1]],1])));
+        assert!(candidates.contains(&json!([[[0,0,1],[0,1,1]],-1])));
+        assert!(!candidates.iter().any(|c| c[0].as_array().is_some_and(|a| a.len() == 3)));
+        faces[2]["plane_normal"] = json!([0.6,0,0.8]);
+        assert!(move_face_candidates(&moved, &sources, &prefix, &faces).is_empty());
+        faces[0]["plane_normal"] = json!([0,0,1]);
+        faces[2]["plane_normal"] = json!([0,0,-1]);
+        assert!(move_face_candidates(&moved, &sources, &prefix, &faces).is_empty());
+    }
+
+    #[test]
+    fn planar_draft_candidates_require_perpendicular_prefix_faces() {
+        let mut source = Feature::new("boss", "B", 0, "moExtrusion_c");
+        source.fid = 8;
+        let mut draft = Feature::new("draft", "D", 1, "moDraft_c");
+        draft.draft_selection = Some((8, 1, 8));
+        let prefix = json!({"features": [{"id": 11, "name": "B"}]});
+        let mut faces = vec![json!({"name":"F11:start", "point":[0,0,0], "plane_normal":[0,0,1]}),
+                             json!({"name":"F11:side:l1", "point":[1,0,1], "plane_normal":[1,0,0]})];
+        assert_eq!(planar_draft_candidates(&draft, &[source.clone()], &prefix, &faces).len(), 2);
+        faces[1]["plane_normal"] = Value::Null;
+        assert!(planar_draft_candidates(&draft, &[source], &prefix, &faces).is_empty());
+    }
+
+    #[test]
+    fn blind_extrude_ends_supply_a_consumed_neutral_plane() {
+        let mut feature = json!({"type": "extrude", "sketch": 3, "extent": {
+            "convention": "total_distance", "direction": "negative", "distance": "Depth"}});
+        let prefix = json!({"features": [{"type": "sketch", "id": 3, "plane": {"plane": {
+            "origin": [0, 0, 25.4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}],
+            "params": [{"name": "Depth", "expr": "101.6"}]});
+        let ends = extrude_end_planes(&feature, &prefix);
+        assert_eq!(ends.len(), 2);
+        assert!((ends[1]["point"][2].as_f64().unwrap() + 76.2).abs() < 1e-9);
+        feature["extent"]["through_all"] = json!(true);
+        assert!(extrude_end_planes(&feature, &prefix).is_empty());
+        feature["extent"]["through_all"] = Value::Null;
+        feature["extent"]["start_offset"] = json!("2");
+        assert!(extrude_end_planes(&feature, &prefix).is_empty());
+    }
+
+    #[test]
+    fn consumed_mixed_neutral_also_tries_the_sides_extrusion_ends() {
+        let mut side = Feature::new("boss", "Side", 0, "moExtrusion_c");
+        side.fid = 8;
+        let mut neutral = Feature::new("cut", "Neutral", 1, "moExtrusion_c");
+        neutral.fid = 9;
+        let mut draft = Feature::new("draft", "D", 2, "moDraft_c");
+        draft.draft_selection = Some((8, 1, 9));
+        let prefix = json!({"features": [
+            {"id": 1, "type": "sketch", "plane": {"plane": {"origin": [0,0,127], "x_dir": [1,0,0], "y_dir": [0,1,0]}}},
+            {"id": 2, "type": "sketch", "plane": {"plane": {"origin": [0,0,25.4], "x_dir": [1,0,0], "y_dir": [0,1,0]}}},
+            {"id": 11, "name": "Side", "type": "extrude", "sketch": 1,
+             "extent": {"convention": "total_distance", "direction": "positive", "distance": "152.4"}},
+            {"id": 12, "name": "Neutral", "type": "extrude", "sketch": 2,
+             "extent": {"convention": "total_distance", "direction": "negative", "distance": "101.6"}}]});
+        let faces = [json!({"name": "F11:side:l1", "point": [2,0,150], "plane_normal": [1,0,0]})];
+        let candidates = planar_draft_candidates(&draft, &[side, neutral], &prefix, &faces);
+        assert_eq!(candidates.len(), 8);
+        assert_eq!(candidates[0][1][2], 127.0);
+    }
+
+    #[test]
+    fn only_additive_extrudes_can_be_unchanged() {
+        assert!(can_keep_unchanged_extrude("boss", None));
+        assert!(can_keep_unchanged_extrude("cut", Some("join")));
+        assert!(!can_keep_unchanged_extrude("cut", None));
+        assert!(!can_keep_unchanged_extrude("boss", Some("cut")));
+        assert!(extrude_unchanged(1e7, 1e7, "cut", None));
+        assert!(!extrude_unchanged(1e7, 1e7 - 0.1, "cut", None));
+        assert!(extrude_unchanged(1e7, 1e7 + 0.1, "boss", None));
+    }
+
+    #[test]
+    fn hole_points_can_exclude_an_unflagged_origin() {
+        let mut sk = Sketch::new("placement", 0);
+        sk.points.extend([(1, (-1., -1.)), (2, (-1., 1.)), (3, (1., 1.)), (4, (1., -1.)), (5, (0., 0.))]);
+        sk.point_flags.extend([(1, 4), (2, 3), (3, 2), (4, 3)]);
+        let sets = hole_point_sets(&sk);
+        assert_eq!(sets[0], [1, 2, 3, 4].into_iter().collect());
+        assert!(sets.contains(&[3].into_iter().collect()));
+        assert!(sets.contains(&[1, 2, 3, 4, 5].into_iter().collect()));
+        assert!(sets.contains(&[1, 2, 3, 4].into_iter().collect()));
+    }
 
     struct EvalAll;
     impl crate::verify::Evaluator for EvalAll {
@@ -4401,6 +4867,62 @@ mod rebuild_tests {
 #[cfg(test)]
 mod both_ways_spans_tests {
     use super::*;
+
+    #[test]
+    fn short_arcs_are_tried_before_unresolved_long_sweeps() {
+        assert_eq!(arc_orders(&[]), vec![None]);
+        assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    #[test]
+    fn reference_edges_rank_the_matching_sketch_frame_first() {
+        let mut sk = crate::features::Sketch::default();
+        sk.points.insert(1, (0.0, 0.0));
+        sk.points.insert(2, (0.01, 0.0));
+        sk.lines.push((1, 2));
+        let matching = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+        let shifted = (matching.0, [0.0, 0.01, 0.0]);
+        let edges = [([0.0; 3], [10.0, 0.0, 0.0], [5.0, 0.0, 0.0])];
+        assert!(edge_alignment_rank(&sk, &matching, &edges) < edge_alignment_rank(&sk, &shifted, &edges));
+    }
+
+    #[test]
+    fn sketch_owned_plane_reference_wins_a_tie() {
+        assert!(plane_source_rank("plane reference after it: face") < plane_source_rank("plane reference before it: face"));
+        assert_eq!(plane_source_rank("rotation in the plane reference"), 0);
+    }
+
+    #[test]
+    fn single_and_paired_frame_changes_precede_the_product() {
+        let pcs: Vec<_> = plane_sets(&[vec![2, 0], vec![1, 0], vec![3, 2, 0]]).collect();
+        assert_eq!(&pcs[..6], &[vec![2, 1, 3], vec![2, 1, 2], vec![2, 1, 0],
+                                vec![2, 0, 3], vec![0, 1, 3], vec![2, 0, 2]]);
+        assert_eq!(pcs.len(), 12);
+        assert_eq!(pcs.iter().collect::<HashSet<_>>().len(), 12);
+        assert_eq!(plane_sets(&[]).collect::<Vec<_>>(), vec![Vec::<usize>::new()]);
+        assert_eq!(plane_sets(&[vec![0], vec![]]).count(), 0);
+    }
+
+    #[test]
+    fn ordinary_parts_keep_cartesian_plane_order() {
+        let orders = vec![vec![2, 0], vec![1, 0], vec![3, 2]];
+        assert_eq!(plane_choices(&orders, false).take(4).collect::<Vec<_>>(),
+                   vec![vec![2,1,3], vec![2,1,2], vec![2,0,3], vec![2,0,2]]);
+        assert_eq!(plane_choices(&orders, true).take(2).collect::<Vec<_>>(),
+                   vec![vec![2,1,3], vec![2,1,2]]);
+    }
+
+    #[test]
+    fn conflicting_extrude_name_is_tried_before_class() {
+        let mut f = Feature::new("cut", "Boss-Extrude", 1, "moCutExtrude_c");
+        f.alt_kind = Some("boss".into());
+        assert_eq!(extrude_ops(&f, false), vec![Some("join"), None]);
+        assert_eq!(extrude_ops(&f, true), vec![None]);
+        f.alt_kind = Some("cut".into());
+        assert_eq!(extrude_ops(&f, false), vec![Some("cut"), None]);
+        f.alt_kind = None;
+        assert_eq!(extrude_ops(&f, false), vec![None]);
+    }
 
     /// The summed span is for both-ways bosses with equal decoded sides only: cuts keep the flag
     /// but the search leaves them be, unequal sides a symmetric extent cannot place, and

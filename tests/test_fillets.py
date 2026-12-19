@@ -70,8 +70,11 @@ class FilletWriterTests(unittest.TestCase):
 
 class ReadTests(unittest.TestCase):
     def part(self, name):
-        hits = [h for r in (r"C:\Solidworks to Solidcraft\samples", r"C:\Solidworks to Solidcraft\out\vault-grabcad")
-                for h in glob.glob(os.path.join(r, "**", name + ".SLDPRT"), recursive=True)]
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        roots = [os.path.join(root, "samples"), os.path.join(root, "out", "vault-grabcad"),
+                 os.path.join(root, "Solidworks Example Grabcad")]
+        roots += [r for r in os.environ.get("SW2SC_SAMPLE_ROOTS", "").split(os.pathsep) if r]
+        hits = [h for r in roots for h in glob.glob(os.path.join(r, "**", name + ".SLDPRT"), recursive=True)]
         if not hits:
             self.skipTest("sample part not on this PC")
         from sw2sc.swfile import SwFile

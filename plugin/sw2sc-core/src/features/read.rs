@@ -357,6 +357,15 @@ fn says_boss(nm: &str) -> bool {
 /// (record index or None, record, name)
 type Named = (Option<usize>, Record, String);
 
+/// Sketch name tails can resemble plane frames. A sketch id cannot name a reference plane.
+fn exclude_sketch_plane_ids(by_id: &mut planes::ById, b: &[u8], named: &[Named]) {
+    for (_, record, _) in named {
+        if record.cls == SKETCH {
+            by_id.remove(&fid(b, record));
+        }
+    }
+}
+
 /// Features KeyWords lists that the record numbering missed, found by their name; and boss /
 /// cut corrected where KeyWords says which. Returned with the rest, in stream order.
 fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
@@ -508,6 +517,19 @@ fn face_ref_re() -> &'static BRegex {
 /// A face reference found: (class tag, feature id, value, next u32, offset).
 type RawRef = (u16, u32, u32, u32, usize);
 
+/// A stream can use an earlier class number for the same end-face record as a
+/// locally declared class. Require the complete tag's trailing values to match
+/// a declared end-face signature before including it.
+fn end_face_tags(refs: &[RawRef], tags: &Tags) -> HashSet<u16> {
+    let mut named: HashSet<u16> = refs.iter().filter(|r| tags.get(&(r.0 as u32)).is_some_and(|c| c == "moEndFaceSurfIdRep_c"))
+        .map(|r| r.0).collect();
+    let signatures: HashSet<(u32, u32)> = refs.iter().filter(|r| named.contains(&r.0) && r.2 <= 1 && r.3 == 0)
+        .map(|r| (r.2, r.3)).collect();
+    let inconsistent: HashSet<u16> = refs.iter().filter(|r| !signatures.contains(&(r.2, r.3))).map(|r| r.0).collect();
+    named.extend(refs.iter().filter(|r| !tags.contains_key(&(r.0 as u32)) && !inconsistent.contains(&r.0)).map(|r| r.0));
+    named
+}
+
 fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     let end = end.min(b.len());
     if from >= end {
@@ -519,13 +541,193 @@ fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     Some((u16_at(g(1), 0), u32_at(g(3), 0), u32_at(g(4), 0), u32_at(g(5), 0), at))
 }
 
+/// A planar draft may name one neutral end and side faces of an earlier
+/// extrude. Each face wrapper starts with its selected face, followed by
+/// adjacent-face references. The rebuilt prefix checks the candidate faces.
+fn planar_draft_selection(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<(u32, usize, u32)> {
+    static HEADER: OnceLock<BRegex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| BRegex::new(
+        r"(?s-u)[\x00-\xff][\x80-\xff][\x00-\xff]{2}\x02\x00\x00\x00\x40\x00\x00([\x00-\xff]{4})[\x00-\xff]{4}"
+    ).unwrap());
+    let end = end.min(b.len());
+    let headers: Vec<_> = header.captures_iter(b.get(start..end)?).filter_map(|c| {
+        let m = c.get(0)?;
+        let owner = c.get(1)?.as_bytes();
+        (owner == &b[start + m.end() - 4..start + m.end()]).then_some((start + m.start(), start + m.end(), u32_at(owner, 0)))
+    }).collect();
+    if !(2..=33).contains(&headers.len()) || headers.iter().any(|h| h.2 != headers[0].2) { return None; }
+    let mut selected = Vec::new();
+    for (i, &(at, after, _)) in headers.iter().enumerate() {
+        let hi = headers.get(i + 1).map_or(end, |h| h.0).min(at + 140);
+        let mut pos = after;
+        let mut found = None;
+        while let Some((_tag, fid, v, nxt, off)) = face_ref_at(b, hi, pos) {
+            if v < 0x8000 && feats.iter().any(|f| f.fid == fid && f.offset < start && matches!(f.kind.as_str(), "boss" | "cut")) {
+                found = Some((fid, v, v <= 1 && (nxt < 16 || nxt == 100_000)));
+                break;
+            }
+            pos = off + 24;
+        }
+        selected.push(found?);
+    }
+    let ends: Vec<_> = selected.iter().filter(|r| r.2).collect();
+    if ends.len() != 1 { return None; }
+    let sides: Vec<_> = selected.iter().filter(|r| !r.2).collect();
+    let unique: HashSet<_> = sides.iter().map(|r| r.1).collect();
+    if sides.is_empty() || unique.len() != sides.len() || sides.iter().any(|r| r.0 != sides[0].0) { return None; }
+    Some((sides[0].0, sides.len(), ends[0].0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MoveMode {
+    Offset,
+    Translate(usize),
+}
+
+/// A line-directed translation has a direction record before the selected faces.
+/// Return the line payload's position so it can be excluded from the selection.
+fn move_mode(b: &[u8], start: usize, end: usize, tags: &Tags) -> Option<MoveMode> {
+    static HEADER: OnceLock<BRegex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| BRegex::new(
+        r"(?s-u)[\x00-\xff][\x80-\xff][\x00-\xff]{2}\x02\x00\x00\x00\x40\x00\x00([\x00-\xff]{4})[\x00-\xff]{4}"
+    ).unwrap());
+    let end = end.min(b.len());
+    let end = header.captures_iter(b.get(start..end)?).find_map(|c| {
+        let m = c.get(0)?;
+        let owner = c.get(1)?.as_bytes();
+        (owner == &b[start + m.end() - 4..start + m.end()]).then_some(start + m.start())
+    }).unwrap_or(end);
+    let locate = |name: &str, lo: usize, hi: usize| -> Option<(usize, usize)> {
+        if let Some(at) = find_in(b, name.as_bytes(), lo, hi) { return Some((at, name.len())); }
+        for (&tag, cls) in tags {
+            if cls == name && tag <= u16::MAX as u32 {
+                if let Some(at) = find_in(b, &(tag as u16).to_le_bytes(), lo, hi) { return Some((at, 2)); }
+            }
+        }
+        None
+    };
+    let Some((at, len)) = locate("moDirectionSpec_c", start, end) else { return Some(MoveMode::Offset); };
+    let after = at + len;
+    locate("moLineRef_w", after, end.min(after + 64)).map(|(at, len)| MoveMode::Translate(at + len))
+}
+
+/// The first face reference in each Move Face wrapper names the selected face.
+/// Subsequent references describe its neighbours.
+fn move_face_selection(b: &[u8], start: usize, end: usize, feats: &[Feature], mode: MoveMode) -> Option<Vec<(u32, u32, bool)>> {
+    static HEADER: OnceLock<BRegex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| BRegex::new(
+        r"(?s-u)[\x00-\xff][\x80-\xff][\x00-\xff]{2}\x02\x00\x00\x00\x40\x00\x00([\x00-\xff]{4})[\x00-\xff]{4}"
+    ).unwrap());
+    let end = end.min(b.len());
+    let headers: Vec<_> = header.captures_iter(b.get(start..end)?).filter_map(|c| {
+        let m = c.get(0)?;
+        // A line reference can contain the same wrapper as a selected face.
+        if mode == MoveMode::Translate(start + m.start()) { return None; }
+        let owner = c.get(1)?.as_bytes();
+        (owner == &b[start + m.end() - 4..start + m.end()])
+            .then_some((start + m.start(), start + m.end(), u32_at(owner, 0)))
+    }).collect();
+    if !(1..=16).contains(&headers.len()) || headers.iter().any(|h| h.2 != headers[0].2) { return None; }
+    let mut selected = Vec::new();
+    for (i, &(at, after, _)) in headers.iter().enumerate() {
+        let hi = headers.get(i + 1).map_or(end, |h| h.0).min(at + 140);
+        let (_, fid, value, tail, _) = face_ref_at(b, hi, after)?;
+        if value >= 0x8000 || !feats.iter().any(|f| f.fid == fid && f.offset < start && matches!(f.kind.as_str(), "boss" | "cut")) {
+            return None;
+        }
+        let item = (fid, value, value <= 1 && (tail < 16 || tail == 100_000));
+        if selected.contains(&item) { return None; }
+        selected.push(item);
+    }
+    Some(selected)
+}
+
 const RESULT: [&str; 3] = ["moCompEdge_c", "edgeRadiusObject_c", "moCompFace_c"];
+
+/// A variable fillet writes its own face number followed by the two faces at
+/// each selected edge. The radius-to-end association is still unresolved.
+fn variable_edge_refs(b: &[u8], recs: &[Record], start: usize, end: usize, own: u32,
+                      fids: &HashSet<u32>, count: usize) -> Vec<(u32, Edge)> {
+    if count == 0 || count > 4096 { return Vec::new() }
+    let mut groups: Vec<(u32, Vec<RawRef>)> = Vec::new();
+    let mut current: Option<(u32, Vec<RawRef>)> = None;
+    let mut at = start;
+    while let Some(r) = face_ref_at(b, end, at) {
+        at = r.4 + 24;
+        let (_, fd, v, _, _) = r;
+        if !fids.contains(&fd) || v >= 0x8000 { continue }
+        if fd == own {
+            if let Some(g) = current.take() {
+                if g.1.len() != 2 { return Vec::new() }
+                groups.push(g);
+            }
+            if v == 0 || v as usize > count { return Vec::new() }
+            current = Some((v, Vec::new()));
+        } else if let Some((_, refs)) = &mut current {
+            refs.push(r);
+            if groups.len() == count - 1 && refs.len() == 2 {
+                groups.push(current.take().unwrap());
+                break;
+            }
+            if refs.len() > 2 { return Vec::new() }
+        }
+    }
+    let ids: HashSet<u32> = groups.iter().map(|g| g.0).collect();
+    if groups.len() != count || ids.len() != count || !(1..=count as u32).all(|n| ids.contains(&n)) {
+        return Vec::new();
+    }
+    let refs: Vec<RawRef> = groups.iter().flat_map(|g| g.1.iter().copied()).collect();
+    let tags = class_tags(recs);
+    let mut named = end_face_tags(&refs, &tags);
+    if named.is_empty() {
+        let all: HashSet<u16> = refs.iter().map(|r| r.0).collect();
+        let big: HashSet<u16> = refs.iter().filter(|r| r.2 > 1).map(|r| r.0).collect();
+        let small: HashSet<u16> = all.difference(&big).copied().collect();
+        named = if small.len() == 1 { small } else {
+            refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect()
+        };
+    }
+    let face = |r: RawRef| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 };
+    groups.into_iter().map(|(id, refs)| (id, (face(refs[0]), face(refs[1])))).collect()
+}
+
+/// Retain the repeated model-space point beside each named radius. Its role
+/// as an edge endpoint still needs verification against a rebuilt prefix.
+fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, f64)]) -> Vec<(String, [f64; 3])> {
+    let end = end.min(b.len());
+    let mut out = Vec::new();
+    for (name, radius) in radii {
+        if name.is_empty() || name.encode_utf16().count() > 255 { return Vec::new() }
+        let mut tag = vec![0xff, 0xfe, 0xff, name.encode_utf16().count() as u8];
+        for c in name.encode_utf16() { tag.extend(c.to_le_bytes()); }
+        let mut at = start.min(end);
+        let mut points = Vec::new();
+        while let Some(i) = find_in(b, &tag, at, end) {
+            let p = i + tag.len();
+            if p + 101 <= end && b[p + 8..p + 12] == [0xff; 4]
+                && b[p + 16..p + 22] == [0xff, 0xfe, 0xff, 0, 0, 0]
+            {
+                let value = f64_at(b, p + 22);
+                let a = [f64_at(b, p + 53), f64_at(b, p + 61), f64_at(b, p + 69)];
+                let c = [f64_at(b, p + 77), f64_at(b, p + 85), f64_at(b, p + 93)];
+                if value.is_finite() && (value * 1000.0 - radius).abs() <= 1e-8 * radius.abs().max(1.0)
+                    && a == c && a.iter().all(|v| v.is_finite() && v.abs() < 100.0)
+                { points.push(a); }
+            }
+            at = i + 1;
+        }
+        if points.len() != 1 { return Vec::new() }
+        out.push((name.clone(), points[0]));
+    }
+    out
+}
 
 /// The edges a fillet rounds: groups of four face references (the two faces that meet there,
 /// then the two at its ends). See the Python for how many and how they are told apart. With
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool) -> Vec<[FaceRef; 4]> {
+
     let mut raw: Vec<RawRef> = Vec::new();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -605,7 +807,9 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
     }
     // which class tag is the end face: by name where this stream defines the class, else the tag
     // whose references are all 0 or 1
-    let mut named: HashSet<u16> = refs.iter().filter(|r| tags.get(&(r.0 as u32)).is_some_and(|c| c == "moEndFaceSurfIdRep_c")).map(|r| r.0).collect();
+    let tags = class_tags(recs);
+    let mut named = end_face_tags(&refs, &tags);
+
     if named.is_empty() {
         let all: HashSet<u16> = refs.iter().map(|r| r.0).collect();
         let big: HashSet<u16> = refs.iter().filter(|r| r.2 > 1).map(|r| r.0).collect();
@@ -957,6 +1161,17 @@ fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Opti
     None
 }
 
+/// An unnamed partition can represent only a single, unmodified import.
+fn standalone_import_index(feats: &[Feature]) -> Option<usize> {
+    if feats.iter().any(|f| !matches!(f.kind.as_str(), "import" | "sketch" | "plane" | "absorbed")) {
+        return None;
+    }
+    let mut imports = feats.iter().enumerate().filter(|(_, f)| f.kind == "import");
+    let (i, f) = imports.next()?;
+    (imports.next().is_none() && f.import_body.is_none()).then_some(i)
+
+}
+
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let stream = feature_stream(sw)?;
@@ -990,7 +1205,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     }
     let kw_sketches: HashSet<String> = Regex::new(r#"<Sketch id="\d+" Name="([^"]*)""#).unwrap().captures_iter(&kw).map(|c| unescape(&c[1])).collect();
     let tags: Tags = class_tags(&recs);
-    let (by_id, by_off) = plane_frames(b, &recs);
+    let (mut by_id, by_off) = plane_frames(b, &recs);
     let mut named: Vec<Named> = Vec::new();
     let mut origin_seen = false;
     // a record named as a dimension (`D2`) that KeyWords doesn't list as a feature is a
@@ -1020,6 +1235,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         (c.as_slice(), class_tags(&rc), at)
     });
     let mut c0_used: HashSet<usize> = HashSet::new();
+    exclude_sketch_plane_ids(&mut by_id, b, &named);
+
     // seeded from the whole file where its numbering drifted before the first sketch
     let mut learned: Tags = super::sketch::handle_tags_file(b, &tags, &recs);
     // the unit KeyWords shows lengths in (as mm), once a value has shown it
@@ -1527,7 +1744,37 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 Some(a) if a != 0.0 && 1e-6 < a.abs() && a.abs() <= 2.0 * std::f64::consts::PI + 1e-9 => a.to_degrees(),
                 _ => 360.0,
             };
+        } else if cls == "VarFillet_c" {
+            // Keep the named radii and selected faces until their endpoint associations are read.
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "variable fillet edge and radius associations unresolved".into();
+            let mut dims = kw_feature(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
+            dims.sort_by_key(|(name, _)| name.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
+            let mut radius_unit = unit;
+            for (name, value) in dims {
+                if !name.strip_prefix('D').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
+                    continue;
+                }
+                if let Some(radius) = kw_length(Some(&value), b, r.offset, end, &mut radius_unit).filter(|v| v.is_finite() && *v > 0.0) {
+                    f.variable_radii_mm.push((name, radius));
+                }
+            }
+            if f.variable_radii_mm.is_empty() {
+                f.reason = "variable fillet's radii not read".into();
+            } else {
+                f.variable_radius_points = variable_radius_points(b, r.offset, end, &f.variable_radii_mm);
+                let n = f.variable_radii_mm.len();
+                let names_ok = f.variable_radii_mm.iter().enumerate().all(|(i, (name, _))|
+                    *name == if i == 0 { "D0".to_string() } else { format!("D0{i}") });
+                if n % 2 == 0 && names_ok {
+                    for (id, edge) in variable_edge_refs(b, &recs, r.offset, end, fid(b, r), &fids, n / 2) {
+                        f.variable_edge_ids.push(id);
+                        f.edges.push(edge);
+                    }
+                }
+            }
         } else if cls == CHAMFER || is_fillet_class(cls, kw_saved_types.get(nm).map(String::as_str)) {
+
             f = Feature::new(if cls == CHAMFER { "chamfer" } else { "fillet" }, nm, r.offset, cls);
             let mut rad = None;
             if let Some(k) = k {
@@ -1792,6 +2039,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             let d1 = dims.iter().find(|d| d.0 == "D1").map(|d| d.1.clone());
             if dims.len() == 1 {
                 // an offset; a translate or rotate names more
+
                 f.move_mm = d1.as_deref().and_then(|t| kw_length(Some(t), b, r.offset, end, &mut unit)).filter(|&v| v != 0.0);
             }
             if f.move_mm.is_none() {
@@ -1974,7 +2222,19 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // 3D patterns, etc. Its points are read from the record; the sketch is written
             // as a regular sketch with points (the surface is chosen in the rebuild)
             let pts = points_3d_found(b, r.offset, end);
-            match if pts.is_empty() { None } else { placement_from_3d(nm, r.offset, &pts) } {
+            let mut spatial = None;
+            if !(out.last().is_some_and(|f| f.cls == HOLE)) {
+                let lines = super::spatial::read_spatial_lines(b, r.offset, end, &tags);
+                if !lines.is_empty() {
+                    let mut sk = Sketch::new(nm, r.offset);
+                    sk.spatial_lines = lines;
+                    sk.add_plane(&(STANDARD_PLANES[0], [0.0, 0.0, 0.0]), "3D sketch in model coordinates", false);
+                    sk.problems.push("3D sketch: straight handles read; remaining entities and path selection unresolved".into());
+                    spatial = Some(sk);
+                }
+            }
+            match spatial.or_else(|| if pts.is_empty() { None } else { placement_from_3d(nm, r.offset, &pts) }) {
+
                 None => {
                     f = Feature::new("tbd", nm, r.offset, cls);
                     f.reason = "3D sketch: its points not read, or not on one plane".into();
@@ -2016,7 +2276,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
         }
         f.fid = fid(b, r);
-        let is_sketch = f.kind == "sketch";
+        // Spatial placement sketches do not replace the last planar profile.
+        let is_sketch = cls == SKETCH && f.kind == "sketch";
         out.push(f);
         if is_sketch {
             last_sketch = Some(out.len() - 1);
@@ -2167,10 +2428,38 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
     // decoded from the records. The code is kept for that genuine decode. See the Python.
-    // (A draft is decoded from its records, its faces in `draft_faces`: it stays.)
+    // A standalone import can be stored in the unnamed partition. A modified
+    // part's final solid cannot supply the original import's source.
+    if let Some(i) = standalone_import_index(&out) {
+        let mut sources = crate::step::parasolid_sources(sw);
+        if sources.len() == 1 && sources[0].0.is_empty() {
+            out[i].import_body = sources.pop().map(|(_, data)| data);
+        }
+    }
+    let selections: Vec<_> = out.iter().map(|f| {
+        if !matches!(f.kind.as_str(), "draft" | "moveface") {
+            return (None, Vec::new(), Some(MoveMode::Offset));
+        }
+        let end = out.iter().filter(|g| g.offset > f.offset).map(|g| g.offset).min().unwrap_or(b.len());
+        let draft = (f.kind == "draft").then(|| planar_draft_selection(b, f.offset, end, &out)).flatten();
+        let mode = (f.kind == "moveface").then(|| move_mode(b, f.offset, end, &tags)).unwrap_or(Some(MoveMode::Offset));
+        let moved = (f.kind == "moveface").then(|| mode.and_then(|m| move_face_selection(b, f.offset, end, &out, m))).flatten().unwrap_or_default();
+        (draft, moved, mode)
+    }).collect();
+    for (f, (selection, moved, mode)) in out.iter_mut().zip(selections) {
+        f.draft_selection = selection;
+        f.move_selection = moved;
+        f.move_translation = matches!(mode, Some(MoveMode::Translate(_)));
+        if mode.is_none() {
+            f.kind = "tbd".into();
+            f.reason = "move face: direction reference is not decoded".into();
+        }
+    }
     for f in out.iter_mut() {
-        if f.kind == "moveface" || (f.kind == "draft" && f.draft_faces.is_empty()) {
+        if (f.kind == "moveface" && f.move_selection.is_empty())
+            || (f.kind == "draft" && f.draft_selection.is_none() && f.draft_faces.is_empty()) {
             f.reason = format!("{}'s faces are only in the saved solid, not decoded from the record yet", f.kind);
+
             f.kind = "tbd".into();
         } else if f.kind == "hole" && !f.points3d.is_empty() {
             f.reason = "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet".into();
@@ -2341,7 +2630,7 @@ fn point_entities_3d(b: &[u8], s: usize, e: usize) -> Vec<[f64; 3]> {
             continue;
         }
         for k in [i + 10, i + 18] {
-            if k + 27 > b.len() || !matches!(b[k + 24], 1 | 8) || b[k + 25] != 0 {
+            if k + 27 > e || !matches!(b[k + 24], 1 | 8) || b[k + 25] != 0 {
                 continue;
             }
             if k == i + 18 && b[i + 8..i + 16].iter().any(|&x| x != 0) {
@@ -2419,7 +2708,10 @@ fn points_3d(b: &[u8], s: usize, e: usize) -> Vec<[f64; 3]> {
     let mut count: HashMap<&[u8], usize> = HashMap::new();
     let mut order: Vec<[f64; 3]> = Vec::new();
     let e = e.min(b.len());
-    for j in s..e.saturating_sub(24).max(s) {
+    if s > e || e - s < 24 {
+        return order;
+    }
+    for j in s..=e - 24 {
         let d = |k: usize| f64::from_le_bytes(b[j + 8 * k..j + 8 * k + 8].try_into().unwrap());
         let p = [d(0), d(1), d(2)];
         if !p.iter().all(|c| c.is_finite() && c.abs() < 10.0)
@@ -2698,6 +2990,28 @@ fn transpose(r: &[V3; 3]) -> [V3; 3] {
         }
     }
     t
+}
+
+fn inverse_rotation_origin(frame: &[V3; 3], translation: V3) -> V3 {
+    std::array::from_fn(|i| -frame[i].iter().zip(translation).map(|(a, b)| a * b).sum::<f64>())
+}
+
+/// Retain alternative interpretations of recorded rigid transforms for the rebuild check.
+fn rotation_planes(sk: &mut Sketch) {
+    let recorded = sk.planes.clone();
+    for (fr, how) in &recorded {
+        if how.contains("rotation") {
+            sk.add_plane(&(transpose(&fr.0), fr.1), &format!("{how} (transposed)"), false);
+        }
+    }
+    for (fr, how) in &recorded {
+        if !how.contains("rotation") || !fr.1.iter().any(|v| v.abs() > 1e-12) {
+            continue;
+        }
+        let origin = inverse_rotation_origin(&fr.0, fr.1);
+        sk.add_plane(&(fr.0, origin), &format!("{how} (inverse translation)"), false);
+        sk.add_plane(&(transpose(&fr.0), origin), &format!("{how} (transposed, inverse translation)"), false);
+    }
 }
 
 /// A hole's placement sketch goes before it; transposed rotations as later candidates; unused
@@ -3538,12 +3852,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         if f.kind != "sketch" {
             continue;
         }
-        let sk = f.sketch.as_mut().unwrap();
-        for (fr, how) in sk.planes.clone() {
-            if how.contains("rotation") {
-                sk.add_plane(&(transpose(&fr.0), fr.1), &format!("{how} (transposed)"), false);
-            }
-        }
+        rotation_planes(f.sketch.as_mut().unwrap());
     }
     // in a part with sketched bends, its sketches' planes are also tried as far off along their
     // own normal as their origin is off the origin, either way (seen: the plate's plane 17 mm off
@@ -3616,7 +3925,8 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     // one whose sketch has no curves read (an older layout) has nothing to build from
     let empty: HashSet<String> = out
         .iter()
-        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty()))
+        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty() && s.spatial_lines.is_empty()))
+
         .map(|f| f.name.clone())
         .collect();
     for k in 0..out.len() {
@@ -3892,20 +4202,282 @@ fn rib_from_faces(f: &mut Feature, faces: &[(String, [f64; 3], [f64; 3], Vec<[f6
     Ok(())
 }
 
-/// A body move's (rotation, translation m), as `_body_move`: the first rotation in its records,
-/// then 8 bytes, then three doubles.
+/// Read a body move's rotation and translation in metres. A frame can precede
+/// the transform with a final coordinate of 1.0. Preserve a sole such candidate
+/// because a one-metre translation has the same representation.
 fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
-    let i = super::planes::triads(b, s, e).next()?;
-    if i + 72 + 8 + 24 > b.len() {
-        return None;
+    let mut frame = None;
+    for i in super::planes::triads(b, s, e) {
+        if i + 72 + 8 + 24 > b.len() { break; }
+        let t: [f64; 3] = f64s(b, i + 80);
+        if !t.iter().all(|x| x.is_finite() && x.abs() < 100.0) { continue; }
+        let candidate = (f64s::<9>(b, i), t);
+        if t[2] == 1.0 {
+            if frame.is_none() { frame = Some(candidate); }
+            continue;
+        }
+        return Some(candidate);
     }
-    let t: [f64; 3] = f64s(b, i + 80);
-    t.iter().all(|x| x.abs() < 100.0).then(|| (f64s::<9>(b, i), t))
+    frame
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn body_move_skips_frames_and_nonfinite_candidates() {
+        use super::*;
+        fn zone(t: [f64; 3]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for x in [1.0f64, 0., 0., 0., 1., 0., 0., 0., 1.] { bytes.extend(x.to_le_bytes()); }
+            bytes.extend([0; 8]);
+            for x in t { bytes.extend(x.to_le_bytes()); }
+            bytes
+        }
+        let mut bytes = zone([0., 0., 1.]);
+        bytes.extend([0xff; 16]);
+        bytes.extend(zone([f64::NAN, 0., 0.]));
+        bytes.extend([0xff; 16]);
+        bytes.extend(zone([0.05, 0., 0.]));
+        assert_eq!(body_move(&bytes, 0, bytes.len()).unwrap().1, [0.05, 0., 0.]);
+        let single = zone([0.1, 0.2, 1.]);
+        assert_eq!(body_move(&single, 0, single.len()).unwrap().1, [0.1, 0.2, 1.]);
+        let near = zone([0., 0., 1. + 1e-10]);
+        assert_eq!(body_move(&near, 0, near.len()).unwrap().1, [0., 0., 1. + 1e-10]);
+        let invalid = zone([f64::NAN, 0., 0.]);
+        assert!(body_move(&invalid, 0, invalid.len()).is_none());
+    }
+    #[test]
+    fn rotated_translation_has_inverse_frame_candidates() {
+        use super::*;
+        let frame = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+        let translation = [0.0, 0.0, -0.42545];
+        let origin = inverse_rotation_origin(&frame, translation);
+        assert_eq!(origin, [0.0, 0.42545, 0.0]);
+        let mut sk = Sketch::new("Sketch", 0);
+        sk.add_plane(&(frame, translation), "rotation in the plane reference", false);
+        sk.add_plane(&(FRONT, [0.0; 3]), "face reference", false);
+        rotation_planes(&mut sk);
+        assert_eq!(sk.planes.len(), 5);
+        assert_eq!(sk.planes[0].0, (frame, translation));
+        assert!(sk.planes.iter().any(|(p, _)| *p == (frame, origin)));
+        assert!(sk.planes.iter().any(|(p, _)| *p == (transpose(&frame), origin)));
+    }
+
+    #[test]
+    fn end_face_tags_require_consistent_unknown_records() {
+        use super::*;
+        let tags: Tags = [(10, "moEndFaceSurfIdRep_c".to_string()), (20, "moFromSktEntSurfIdRep_c".to_string())].into_iter().collect();
+        let refs: Vec<RawRef> = [(10, 1, 1, 0), (30, 2, 1, 0), (30, 3, 1, 0), (20, 4, 1, 0),
+            (40, 5, 1, 0), (40, 6, 2, 0), (50, 7, 1, 5)].into_iter().map(|(a,b,c,d)| (a,b,c,d,0)).collect();
+        assert_eq!(end_face_tags(&refs, &tags), [10, 30].into_iter().collect());
+        assert!(end_face_tags(&[(30, 2, 1, 0, 0)], &tags).is_empty());
+    }
+    #[test]
+    fn planar_draft_selection_requires_one_end_and_distinct_sides() {
+        use super::*;
+        fn header() -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0, 0, 0, 0x40, 0, 0];
+            b.extend(42u32.to_le_bytes());
+            b.extend(42u32.to_le_bytes());
+            b
+        }
+        fn face(fid: u32, value: u32, tail: u32) -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0x80, 0, 0];
+            for x in [fid, 0, value, tail] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        let mut source = Feature::new("boss", "B", 0, BOSS);
+        source.fid = 8;
+        let mut b = vec![0];
+        for (v, tail) in [(3, u32::MAX), (0, 0), (4, u32::MAX)] {
+            b.extend(header()); b.extend(face(8, v, tail));
+        }
+        assert_eq!(planar_draft_selection(&b, 1, b.len(), &[source.clone()]), Some((8, 2, 8)));
+        let mut neutral = Feature::new("cut", "C", 0, CUT);
+        neutral.fid = 9;
+        let mut mixed = vec![0];
+        mixed.extend(header()); mixed.extend(face(9, 0, 0));
+        mixed.extend(header()); mixed.extend(face(8, 3, u32::MAX));
+        assert_eq!(planar_draft_selection(&mixed, 1, mixed.len(), &[source.clone(), neutral]), Some((8, 1, 9)));
+        b.extend(header()); b.extend(face(8, 4, u32::MAX));
+        assert_eq!(planar_draft_selection(&b, 1, b.len(), &[source]), None);
+    }
+
+    #[test]
+    fn move_mode_requires_a_line_direction_before_faces() {
+        let tags = Tags::from([(0x8123, "moDirectionSpec_c".into()), (0x8124, "moLineRef_w".into())]);
+        let named = b"moDirectionSpec_c\0moLineRef_w";
+        assert_eq!(move_mode(named, 0, named.len(), &tags), Some(MoveMode::Translate(named.len())));
+        let tagged = [0x23, 0x81, 0, 0, 0x24, 0x81];
+        assert_eq!(move_mode(&tagged, 0, tagged.len(), &tags), Some(MoveMode::Translate(tagged.len())));
+        let unsupported = b"moDirectionSpec_c\0moEdgeRef_w";
+        assert_eq!(move_mode(unsupported, 0, unsupported.len(), &tags), None);
+        assert_eq!(move_mode(b"offset", 0, 6, &tags), Some(MoveMode::Offset));
+        let mut after_face = vec![1, 0x80, 0, 0, 2, 0, 0, 0, 0x40, 0, 0];
+        after_face.extend(42u32.to_le_bytes()); after_face.extend(42u32.to_le_bytes());
+        after_face.extend(named);
+        assert_eq!(move_mode(&after_face, 0, after_face.len(), &tags), Some(MoveMode::Offset));
+    }
+
+    #[test]
+    fn move_face_selection_uses_first_reference_per_wrapper() {
+        fn header() -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0, 0, 0, 0x40, 0, 0];
+            b.extend(42u32.to_le_bytes()); b.extend(42u32.to_le_bytes()); b
+        }
+        fn face(fid: u32, value: u32, tail: u32) -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0x80, 0, 0];
+            for x in [fid, 0, value, tail] { b.extend(x.to_le_bytes()); } b
+        }
+        let mut boss = Feature::new("boss", "B", 0, BOSS); boss.fid = 8;
+        let mut cut = Feature::new("cut", "C", 0, CUT); cut.fid = 9;
+        let mut b = vec![0];
+        b.extend(header()); b.extend(face(8, 11, u32::MAX)); b.extend(face(9, 3, 0));
+        b.extend(header()); b.extend(face(9, 0, 0));
+        assert_eq!(move_face_selection(&b, 1, b.len(), &[boss.clone(), cut.clone()], MoveMode::Offset),
+                   Some(vec![(8, 11, false), (9, 0, true)]));
+        assert!(move_face_selection(&b, 1, b.len() - 1, &[boss.clone(), cut.clone()], MoveMode::Offset).is_none());
+        assert!(move_face_selection(&b, 1, b.len(), &[boss.clone()], MoveMode::Offset).is_none());
+        b.extend(header()); b.extend(face(9, 0, 0));
+        assert!(move_face_selection(&b, 1, b.len(), &[boss, cut], MoveMode::Offset).is_none());
+    }
+
+    #[test]
+    fn move_direction_reference_is_not_a_selected_face() {
+        fn header() -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0, 0, 0, 0x40, 0, 0];
+            b.extend(42u32.to_le_bytes()); b.extend(42u32.to_le_bytes()); b
+        }
+        fn face(fid: u32, value: u32) -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0x80, 0, 0];
+            for x in [fid, 0, value, u32::MAX] { b.extend(x.to_le_bytes()); } b
+        }
+        let mut boss = Feature::new("boss", "B", 0, BOSS); boss.fid = 8;
+        let mut cut = Feature::new("cut", "C", 0, CUT); cut.fid = 9;
+        let tags = Tags::from([(0x8123, "moDirectionSpec_c".into()), (0x8124, "moLineRef_w".into())]);
+        for direction in [&b"moDirectionSpec_c\0moLineRef_w"[..], &[0x23, 0x81, 0x24, 0x81][..]] {
+            let mut b = vec![0]; b.extend(direction);
+            b.extend(header()); b.extend(face(8, 11));
+            b.extend(header()); b.extend(face(9, 10));
+            b.extend(header()); b.extend(face(9, 14));
+            let mode = move_mode(&b, 1, b.len(), &tags).unwrap();
+            assert_eq!(move_face_selection(&b, 1, b.len(), &[boss.clone(), cut.clone()], mode),
+                       Some(vec![(9, 10, false), (9, 14, false)]));
+        }
+    }
+
+    #[test]
+    fn sketch_ids_are_not_reference_planes() {
+        use super::*;
+        let mut b = vec![0u8; 80];
+        for (offset, id) in [(0usize, 41u16), (40usize, 42u16)] {
+            b[offset..offset + 5].copy_from_slice(&[0xff, 0xfe, 0xff, 1, b'S']);
+            b[offset + 14..offset + 16].copy_from_slice(&id.to_le_bytes());
+        }
+        let named = vec![
+            (None, Record { offset: 0, number: 0, cls: SKETCH.into(), new_class: false }, "Sketch1".into()),
+            (None, Record { offset: 40, number: 0, cls: "moRefPlane_c".into(), new_class: false }, "Plane1".into()),
+        ];
+        let mut by_id = planes::ById::new();
+        by_id.insert(41, (STANDARD_PLANES[0], [0.0; 3]));
+        by_id.insert(42, (STANDARD_PLANES[0], [0.0; 3]));
+        exclude_sketch_plane_ids(&mut by_id, &b, &named);
+        assert!(!by_id.contains_key(&41));
+        assert!(by_id.contains_key(&42));
+    }
+
     use super::*;
+
+    #[test]
+    fn partition_is_only_a_source_for_one_standalone_import() {
+        let feature = |kind| Feature::new(kind, kind, 0, "");
+        let imported = feature("import");
+        assert_eq!(standalone_import_index(&[feature("plane"), imported.clone(), feature("sketch")]), Some(1));
+        assert_eq!(standalone_import_index(&[imported.clone(), feature("cut")]), None);
+        assert_eq!(standalone_import_index(&[feature("boss"), imported.clone()]), None);
+        assert_eq!(standalone_import_index(&[imported.clone(), feature("split")]), None);
+        assert_eq!(standalone_import_index(&[imported.clone(), imported.clone()]), None);
+        let mut local = imported;
+        local.import_body = Some(vec![1]);
+        assert_eq!(standalone_import_index(&[local]), None);
+    }
+
+    #[test]
+    fn variable_radius_points_require_a_matching_repeated_point() {
+        let mut b = vec![0xff, 0xfe, 0xff, 2, b'D', 0, b'0', 0];
+        let p = b.len();
+        b.resize(p + 101, 0);
+        b[p + 8..p + 12].copy_from_slice(&[0xff; 4]);
+        b[p + 16..p + 22].copy_from_slice(&[0xff, 0xfe, 0xff, 0, 0, 0]);
+        b[p + 22..p + 30].copy_from_slice(&0.0125f64.to_le_bytes());
+        for offset in [53, 77] {
+            for (i, v) in [0.1f64, -0.2, 0.3].into_iter().enumerate() {
+                b[p + offset + i * 8..p + offset + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let radii = [("D0".to_string(), 12.5)];
+        assert_eq!(variable_radius_points(&b, 0, b.len(), &radii), vec![("D0".to_string(), [0.1, -0.2, 0.3])]);
+        assert!(variable_radius_points(&b, 0, b.len() - 1, &radii).is_empty());
+        assert!(variable_radius_points(&b, 0, b.len(), &[("D0".to_string(), 13.0)]).is_empty());
+        let both = [b.clone(), b.clone()].concat();
+        assert!(variable_radius_points(&both, 0, both.len(), &radii).is_empty());
+    }
+
+    #[test]
+    fn variable_edges_require_all_own_faces() {
+        let reference = |tag: u16, fid: u32, value: u32, next: u32| {
+            let mut b = Vec::new();
+            for v in [tag, 0, 0x8020, 0] { b.extend(v.to_le_bytes()); }
+            for v in [fid, 0, value, next] { b.extend(v.to_le_bytes()); }
+            b
+        };
+        let mut b = Vec::new();
+        for (tag, fid, value, next) in [(0x8012, 10, 2, 0), (0x8010, 11, 4, 100), (0x8011, 12, 0, 0),
+                                         (0x8012, 10, 1, 0), (0x8010, 11, 5, 100), (0x8011, 12, 1, 0)] {
+            b.extend(reference(tag, fid, value, next));
+        }
+        let ids = [10, 11, 12].into_iter().collect();
+        let refs = variable_edge_refs(&b, &[], 0, b.len(), 10, &ids, 2);
+        assert_eq!(refs.len(), 2);
+        assert_eq!((refs[0].0, refs[0].1.0.side, refs[0].1.1.side), (2, true, false));
+        assert!(variable_edge_refs(&b, &[], 0, b.len() - 24, 10, &ids, 2).is_empty());
+        assert!(variable_edge_refs(&b, &[], 0, b.len(), 10, &ids, 3).is_empty());
+    }
+
+    #[test]
+    fn spatial_point_records_stay_inside_the_feature() {
+        let p = [0.0231f64, 0.0367, 0.0449];
+        let mut b = 1.0f64.to_le_bytes().to_vec();
+        b.extend_from_slice(&0x8038u16.to_le_bytes());
+        b.extend_from_slice(&1.0f64.to_le_bytes());
+        b.extend_from_slice(&0x000eu16.to_le_bytes());
+        for v in p { b.extend_from_slice(&v.to_le_bytes()); }
+        b[0] = 1;
+        b[8..10].copy_from_slice(&0xbf80u16.to_le_bytes());
+        assert_eq!(point_records_3d(&b, 0, b.len()), vec![(p, 1)]);
+        assert!(point_records_3d(&b, 0, b.len() - 1).is_empty());
+        assert!(point_records_3d(&b, 0, 8).is_empty());
+    }
+
+    #[test]
+    fn repeated_spatial_point_can_end_at_the_feature_boundary() {
+        let p = [0.0231f64, 0.0367, 0.0449];
+        let mut b = Vec::new();
+        for v in p { b.extend_from_slice(&v.to_le_bytes()); }
+        b.extend_from_slice(&[0x55, 0x66, 0x77]);
+        for v in p { b.extend_from_slice(&v.to_le_bytes()); }
+        assert_eq!(points_3d(&b, 0, b.len()), vec![p]);
+        assert!(points_3d(&b, 0, b.len() - 1).is_empty());
+    }
+
+    #[test]
+    fn displayed_variable_radius_uses_document_units() {
+        let mut b = vec![0x55, 0x66, 0x77];
+        b.extend_from_slice(&0.0127f64.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+        let mut unit = Some(25.4);
+        assert!((kw_length(Some("R0.5"), &b, 0, b.len(), &mut unit).unwrap() - 12.7).abs() < 1e-8);
+    }
 
     /// A boss extrude the record stream files under its own class rather than moExtrusion_c:
     /// ampoule.SLDPRT (a GitHub-issue part) carries its last feature as moBoss_c while KeyWords

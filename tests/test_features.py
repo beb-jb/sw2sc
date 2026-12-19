@@ -5,10 +5,8 @@ import unittest
 from sw2sc import features
 
 DOCS = os.path.expanduser(r"~\Documents")
-SLIPPAD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "..", "..", "samples",
-                       "slippad-solidworks")
-if not os.path.isdir(SLIPPAD):
-    SLIPPAD = r"C:\Solidworks to Solidcraft\samples\slippad-solidworks"
+SLIPPAD = os.environ.get("SW2SC_SLIPPAD_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "samples", "slippad-solidworks")
 
 
 def sketch(points, lines=(), arcs=(), circles=()):
@@ -505,6 +503,16 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual(selected.construction_circles, {0})
         self.assertTrue(written["sketch"]["curves"][1]["construction"])
 
+    def test_unresolved_circle_dimension_uses_a_unique_curve_index(self):
+        sk = sketch({1: (0, 0), 2: (10, 0)}, circles=[(1, 0.002)])
+        sk.dims = [("D7", "sgCircleDim", 0.004, [("sgArcHandle", 99)])]
+        written = features.sketch_feature(sk, 1)
+        con = written["sketch"]["constraints"][0]
+        self.assertEqual((con["type"], con["c"]), ("diameter", 0))
+        sk.circles.append((2, 0.002))
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
     def test_line_distance_requires_two_parallel_lines_with_matching_separation(self):
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
         sk.curve_of = {("line", 2): "l1", ("line", 1): "l2"}
@@ -792,6 +800,28 @@ def test_plane_record_flag_then_bare_minus_one():
     from sw2sc.features import _plane_record
     b = b"\x16\x81" + b"\x83\x80\x02\x00" + bytes(29) + b"\x01" + bytes(11) + b"\xff" * 4 + b"\x00\x8d"
     assert _plane_record(b, 0, False) == (0xFFFFFFFF, len(b) - 2)
+
+
+def test_face_frame_projects_stored_axes_onto_the_face():
+    import struct
+    from sw2sc.planes import _face_frame_at
+
+    def record(normal, x=(1, 0, 0), y=(0, 1, 0), z=(0, 0, 1)):
+        return (struct.pack("<6d", 0.1, 0.2, 0.3, *normal) + b"\x01"
+                + struct.pack("<9d", *x, *y, *z))
+
+    frames = _face_frame_at(record((-1, 0, 0)), 0)
+    assert len(frames) == 4
+    assert frames[0] == (((0, 0, 1), (0, 1, 0), (-1, 0, 0)), (0.1, 0.2, 0.3))
+    oblique = _face_frame_at(record((2 ** -0.5, 2 ** -0.5, 0)), 0)
+    for (x, y, n), _origin in frames + oblique:
+        assert all(abs(sum(a * b for a, b in zip(u, v))) < 1e-9
+                   for u, v in ((x, y), (x, n), (y, n)))
+        assert all(abs(sum(a * a for a in u) - 1) < 1e-9 for u in (x, y, n))
+    assert _face_frame_at(record((0, 0, 1)), 0) == (
+        ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (0.1, 0.2, 0.3))
+    assert _face_frame_at(record((-1, 0, 0), z=(0, 1, 0)), 0) is None
+    assert _face_frame_at(record((float("nan"), 0, 0)), 0) is None
 
 
 def _v2015_file(streams):

@@ -1,3 +1,47 @@
+# Development verification, 2026-12-19
+
+The latest public-fixture Python suite passed 299 pytest cases with eight skipped.
+Unittest ran 248 cases with eight skipped.
+The release Rust suite passed 155 tests. The rebuilt WASM package passed all eight
+host cases. Each produced an editable tree and passed the metric and shape checks
+against its reference. Seven passed two-way difference checks. One used exact face
+comparison after one boolean difference was unavailable. The public sketch audit
+retained 637 of 796 dimensions.
+
+The earlier reader comparison agreed across 219 inputs. Seven decoded designs differed
+in STEP entity sequences; the structure comparison excludes STEP text. Full geometry
+equivalence of those differing STEP payloads remains open.
+
+## SolidCraft verification CLI
+
+Use the current stable SolidCraft release for rebuild measurements. Fetch its official GitHub
+tag in the source checkout and use the corresponding official release CLI archive when available.
+Verify the archive against the release checksums before extracting it. Keep the executable and
+its accompanying files together. Set `SOLIDCRAFT_CLI` to the executable and `SOLIDCRAFT_SRC` to
+the matching checkout when the defaults do not apply.
+
+For a portable release, record `version`, `tag`, `commit`, `release_url` and `cli_sha256` in
+`solidcraft-cli.release.json` next to the executable. The verifier checks the executable hash,
+the checkout's clean state and the release tag's commit. It reports unverified installed copies
+as stale. Portable releases under `SOLIDCRAFT_RELEASES` are also discovered automatically when
+they use the `VERSION/extracted/solidcraft-cli-*/` directory structure. Record the CLI version
+and checkout commit with each measurement.
+
+Unset `SOLIDCRAFT_SRC` when running tests that create temporary checkouts so those tests can
+discover their own checkout. Set it for rebuild measurements against the verified release.
+
+The native rebuild of NIST CTC 01 (2018) now passes the geometry gate after the
+search tries the recorded non-origin hole placements. The candidate's volume and
+area are within 0.1% of the reference, and both geometric differences pass the
+same tolerance. The reader retains the earlier placement candidates.
+
+The Python suite passed 234 tests with 12 skipped. The release Rust suite passed
+120 tests. The current work also improves agreement between the Python and Rust
+sketch relation writers. Further differences remain in the broader reader comparison.
+
+The NIST table below records an earlier full run. Its counts are historical until
+the full set has been rerun with the current changes.
+
 ## What's new on dev since 0.17.3
 
 - **More of the feature tree converts:** Draft, Move Face, Rib, Revolve, Body Move/Copy (translation) and Split (as Split Body).
@@ -24,7 +68,7 @@ surfaces, areas and centres. Expected sketch dimensions must also reach the deli
 geometric matches and dimension retention separately. An imported-solid fallback is not counted as
 conversion success.
 
-Latest full eight-job run: **0 of 19 converted; 12 of 19 fully decoded and attempted a rebuild;
+Earlier full eight-job run: **0 of 19 converted; 12 of 19 fully decoded and attempted a rebuild;
 7 of 19 still blocked by unread features or sketches.** Before this batch those figures were 0,
 4 and 15 respectively.
 

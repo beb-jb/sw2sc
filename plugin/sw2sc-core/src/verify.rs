@@ -297,7 +297,10 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "sheetbase") && !feats.iter().any(|f| f.kind == "sheetrule") {
         return false;
     }
-    feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()))
+    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()));
+    // A source consisting of imported bodies and reference features is already decoded.
+    solid || feats.iter().any(|f| f.kind == "import" && f.import_body.is_some())
+
 }
 
 /// Why a rebuild doesn't match, in the shape of a cause.
@@ -345,6 +348,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
+
+    #[test]
+    fn imported_source_without_later_solid_features_is_decoded() {
+        use crate::features::Feature;
+        let mut imported = Feature::new("import", "Imported", 0, "Import");
+        assert!(!fully_decoded(&[imported.clone()]));
+        imported.import_body = Some(vec![1]);
+        assert!(fully_decoded(&[imported.clone()]));
+        let unresolved = Feature::new("tbd", "Unknown", 1, "Unknown");
+        assert!(!fully_decoded(&[imported, unresolved]));
+    }
 
     #[test]
     fn equal_totals_at_different_centres_are_rejected() {

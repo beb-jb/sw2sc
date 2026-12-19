@@ -507,6 +507,7 @@ fn read_sketch_once(
     recover_dimension_lines(sk);
     recover_dimension_circles(sk);
     recover_attachment_lines(b, sk, s, e);
+    recover_symmetric_dimension_lines(sk);
     recover_relation_lines(b, sk, s, e);
     recover_axis_operands(sk);
     centres_from_relations(sk);
@@ -1482,6 +1483,96 @@ fn centres_from_relations(sk: &mut Sketch) {
 /// Recover unresolved line-distance references from their saved relations. A reference is built
 /// only from incidence points whose line is fixed by at least two points, or by an orientation and
 /// one point. Every distance using the reference must match exactly.
+/// Recover a construction reference when two independently dimensioned pairs
+/// establish the same midline. The reference never becomes profile geometry.
+fn recover_symmetric_dimension_lines(sk: &mut Sketch) {
+    const EPS: f64 = 1e-9;
+    type Point = (f64, f64);
+    fn pair(d: &Dim) -> Option<(u32, u32)> {
+        if d.cls != "sgLLDist" || d.handles.len() != 2 || d.handles.iter().any(|h| h.cls != "sgLineHandle") {
+            return None;
+        }
+        let (a, b) = (d.handles[0].id, d.handles[1].id);
+        (a != b).then_some((a, b))
+    }
+    fn line(sk: &Sketch, h: u32) -> Option<(Point, Point)> {
+        let cid = sk.curve_of.get(&( "line".into(), u16::try_from(h).ok()?))?;
+        let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+        let &(a, b) = sk.lines.get(n)?;
+        let (&p, &q) = (sk.points.get(&a)?, sk.points.get(&b)?);
+        (p.0.is_finite() && p.1.is_finite() && q.0.is_finite() && q.1.is_finite() && hypot(p, q) > EPS).then_some((p, q))
+    }
+    fn dot(a: Point, b: Point) -> f64 { a.0*b.0 + a.1*b.1 }
+    fn cross(a: Point, b: Point) -> f64 { a.0*b.1 - a.1*b.0 }
+    struct Witness {
+        source: u32, distance: f64, base: (Point, Point), normal: Point, opposites: Vec<Point>,
+    }
+    let mut missing: Vec<u32> = sk.dims.iter().filter_map(pair).flat_map(|(a, b)| [a, b])
+        .filter(|&h| u16::try_from(h).ok().is_some_and(|id| !sk.curve_of.contains_key(&( "line".into(), id)))).collect();
+    missing.sort();
+    missing.dedup();
+    for hid in missing {
+        if sk.srec_geom.contains_key(&( "line".into(), hid as u16)) || sk.relations.iter().any(|r|
+            r.groups.iter().any(|g| g.iter().any(|h| h.cls == "line" && h.id == hid))) { continue }
+        let uses: Vec<&Dim> = sk.dims.iter().filter(|d| d.handles.iter().any(|h| h.cls == "sgLineHandle" && h.id == hid)).collect();
+        if uses.len() < 2 || uses.iter().any(|d| pair(d).is_none()) { continue }
+        let mut witnesses = Vec::new();
+        for d in &uses {
+            let (a, b) = pair(d).unwrap();
+            let other = if a == hid { b } else { a };
+            let Some(base) = line(sk, other) else { break };
+            let distance = d.value.abs();
+            if !distance.is_finite() || distance <= EPS { break }
+            let (p, q) = base;
+            let len = hypot(p, q);
+            let normal = (-(q.1-p.1)/len, (q.0-p.0)/len);
+            let offset = dot(normal, p);
+            let mut opposites = Vec::new();
+            for control in &sk.dims {
+                let Some((a, b)) = pair(control) else { continue };
+                if (a != other && b != other) || !control.value.is_finite() || (control.value.abs()-2.0*distance).abs() > EPS { continue }
+                let Some((r, s)) = line(sk, if a == other { b } else { a }) else { continue };
+                let direction = (s.0-r.0, s.1-r.1);
+                if dot(normal, direction).abs() > EPS * direction.0.hypot(direction.1) { continue }
+                if ((dot(normal, r)-offset).abs()-2.0*distance).abs() <= EPS { opposites.push(r); }
+            }
+            witnesses.push(Witness { source: other, distance, base, normal, opposites });
+        }
+        if witnesses.len() != uses.len() || witnesses.iter().map(|w| w.source).collect::<HashSet<_>>().len() < 2 { continue }
+        let first = &witnesses[0];
+        if first.opposites.is_empty() || !witnesses.iter().any(|w| (w.distance-first.distance).abs() > EPS) { continue }
+        let normal = first.normal;
+        let mut centers: Vec<f64> = Vec::new();
+        for &opposite in &first.opposites {
+            let center = (dot(normal, first.base.0) + dot(normal, opposite)) / 2.0;
+            if centers.iter().any(|c| (c-center).abs() <= EPS) { continue }
+            if witnesses.iter().all(|w| {
+                let offset = dot(normal, w.base.0);
+                cross(normal, w.normal).abs() <= EPS && ((offset-center).abs()-w.distance).abs() <= EPS
+                    && w.opposites.iter().any(|&p| (dot(normal, p)-(2.0*center-offset)).abs() <= EPS)
+            }) { centers.push(center); }
+        }
+        if centers.len() != 1 { continue }
+        let shift = centers[0] - dot(normal, first.base.0);
+        let base = first.base;
+        if sk.point_order.is_empty() { sk.point_order.extend(sk.points.keys().copied()); }
+        let mut ids = Vec::new();
+        for p in [base.0, base.1] {
+            let xy = (p.0 + shift*normal.0, p.1 + shift*normal.1);
+            let existing = sk.points.iter().find(|(_, &v)| hypot(v, xy) <= 1e-12).map(|(&id, _)| id);
+            let id = existing.unwrap_or_else(|| {
+                let id = sk.points.keys().max().copied().unwrap_or(0) + 1;
+                sk.points.insert(id, xy);
+                id
+            });
+            ids.push(id);
+        }
+        sk.lines.push((ids[0], ids[1]));
+        sk.construction.insert(sk.lines.len()-1);
+        sk.curve_of.insert(("line".into(), hid as u16), format!("l{}", sk.lines.len()));
+    }
+}
+
 fn recover_dimension_lines(sk: &mut Sketch) {
     fn point_option(handle: u32, mode: &str, p: &IndexMap<u32, (f64, f64)>, order: &[u32]) -> Option<u32> {
         let pid = match mode {
@@ -2390,6 +2481,91 @@ pub(super) fn parameter_records(b: &[u8], s: usize, e: usize) -> Vec<(usize, Str
     out
 }
 
+fn legacy_dimension_refs(b: &[u8], tags: &Tags, j: usize, end: usize) -> Option<[(String, u16); 2]> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r"(?-u)((?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff\xff\xff\xff){2})\x01\x00\x01\x00\x01\x00\x00\x00\x00\x00").unwrap());
+    let end = end.min(j.saturating_add(110)).min(b.len());
+    if j >= end { return None; }
+    let m = re.captures(&b[j..end])?.get(1)?;
+    let at = j + m.start();
+    Some([(tags.get(&(u16_at(b, at) as u32))?.clone(), u16_at(b, at + 2)),
+          (tags.get(&(u16_at(b, at + 8) as u32))?.clone(), u16_at(b, at + 10))])
+}
+
+fn legacy_dimension_points(b: &[u8], tags: &Tags, j: usize, end: usize,
+                           raw: &[(u32, f64, f64, bool)], order: &[u32],
+                           points: &IndexMap<u32, (f64, f64)>, cls: &str, value: f64) -> Vec<Handle> {
+    // Older dimensions store two 8-byte references and a flag trailer. The
+    // point records and measured distance must both corroborate their positions.
+    let Some(refs) = legacy_dimension_refs(b, tags, j, end) else { return Vec::new() };
+    let mut ids = Vec::new();
+    for (kind, id) in refs {
+        if !matches!(kind.as_str(), "sgSketch" | "sgPointHandle") {
+            return Vec::new();
+        }
+        let h = id as usize;
+        let Some(&(pid, x, y, true)) = raw.get(h) else { return Vec::new() };
+        let positions: Vec<_> = order.iter().enumerate().filter(|(_, q)| {
+            **q == pid && points.get(*q).is_some_and(|p| (p.0 - x).hypot(p.1 - y) < 1e-12)
+        }).map(|(i, _)| i).collect();
+        if positions.len() != 1 { return Vec::new(); }
+        ids.push(positions[0]);
+    }
+    let (a, c) = (points[&order[ids[0]]], points[&order[ids[1]]]);
+    let (dx, dy) = (c.0 - a.0, c.1 - a.1);
+    let measure = match cls { "sgPntPntDist" => dx.hypot(dy), "sgPntPntHorDist" => dx.abs(), _ => dy.abs() };
+    if !((measure - value).abs() < 1e-9) { return Vec::new(); }
+    ids.into_iter().map(|i| Handle { cls: "sgPointHandle".into(), id: i as u32 }).collect()
+}
+
+fn legacy_dimension_lines(b: &[u8], tags: &Tags, j: usize, end: usize,
+                          raw: &[(u32, f64, f64, bool)], order: &[u32],
+                          sk: &Sketch, cls: &str, value: f64) -> Vec<Handle> {
+    let Some(refs) = legacy_dimension_refs(b, tags, j, end) else { return Vec::new() };
+    let lines = |h: u16| {
+        [Some(h), h.checked_add(1)].into_iter().flatten().filter_map(|id| {
+            let cid = sk.curve_of.get(&("line".into(), id))?;
+            let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+            let &(a, c) = sk.lines.get(n)?;
+            Some((id, cid.clone(), *sk.points.get(&a)?, *sk.points.get(&c)?))
+        }).collect::<Vec<_>>()
+    };
+    let mut matches: Vec<(String, Vec<Handle>)> = Vec::new();
+    if cls == "sgLLDist" && refs.iter().all(|(k, _)| k == "sgLineHandle") {
+        for (h1, c1, a, b1) in lines(refs[0].1) {
+            for (h2, c2, c, d) in lines(refs[1].1) {
+                let (u, v) = ((b1.0-a.0, b1.1-a.1), (d.0-c.0, d.1-c.1));
+                let (lu, lv) = (u.0.hypot(u.1), v.0.hypot(v.1));
+                if c1 == c2 || lu == 0.0 || lv == 0.0 || (u.0*v.1-u.1*v.0).abs() > 1e-9*lu*lv { continue; }
+                let distance = ((a.0-c.0)*v.1-(a.1-c.1)*v.0).abs()/lv;
+                let key = format!("{c1}:{c2}");
+                if (distance-value.abs()).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == key) {
+                    matches.push((key, vec![Handle { cls: "sgLineHandle".into(), id: h1 as u32 },
+                                          Handle { cls: "sgLineHandle".into(), id: h2 as u32 }]));
+                }
+            }
+        }
+    } else if cls == "sgPntLineDist" && matches!(refs[0].0.as_str(), "sgSketch" | "sgPointHandle") && refs[1].0 == "sgLineHandle" {
+        let Some(&(pid, x, y, true)) = raw.get(refs[0].1 as usize) else { return Vec::new() };
+        let positions: Vec<_> = order.iter().enumerate().filter(|(_, q)| {
+            **q == pid && sk.points.get(*q).is_some_and(|p| (p.0-x).hypot(p.1-y) < 1e-12)
+        }).map(|(i, _)| i).collect();
+        if positions.len() != 1 { return Vec::new(); }
+        let pos = positions[0];
+        let p = sk.points[&order[pos]];
+        for (id, cid, a, c) in lines(refs[1].1) {
+            let (dx, dy) = (c.0-a.0, c.1-a.1);
+            let length = dx.hypot(dy);
+            let distance = if length > 0.0 { ((p.0-a.0)*dy-(p.1-a.1)*dx).abs()/length } else { -1.0 };
+            if (distance-value).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == cid) {
+                matches.push((cid, vec![Handle { cls: "sgPointHandle".into(), id: pos as u32 },
+                                        Handle { cls: "sgLineHandle".into(), id: id as u32 }]));
+            }
+        }
+    }
+    if matches.len() == 1 { matches.pop().unwrap().1 } else { Vec::new() }
+}
+
 pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, parameters: &[(usize, String)]) -> Vec<Handle> {
     let mut end = parameters.iter().filter(|(at, _)| *at > j).map(|(at, _)| *at).min().unwrap_or(end).min(end).min(b.len());
     if j < end {
@@ -2517,6 +2693,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
     let mut raw_points: Vec<(u32, f64, f64, bool)> = entities(b, s, e).iter().filter_map(|x| {
         if let Ent::P(pid, x, y, located) = x { Some((*pid, *x, *y, *located)) } else { None }
     }).collect();
+    let has_raw_points = !raw_points.is_empty();
     if raw_points.is_empty() {
         raw_points.extend(order.iter().map(|pid| (*pid, sk.points[pid].0, sk.points[pid].1, true)));
     }
@@ -2723,6 +2900,20 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         };
         if (measure - *v).abs() < 1e-9 {
             *handles = positions.into_iter().map(|candidates| Handle { cls: "sgPointHandle".into(), id: candidates[0] as u32 }).collect();
+        }
+    }
+    if has_raw_points {
+        for (n, (j, nm)) in parameters.iter().enumerate() {
+            let Some((cls, value, handles)) = found.get_mut(nm) else { continue };
+            if !handles.is_empty() || !matches!(cls.as_str(), "sgPntPntDist" | "sgPntPntHorDist" | "sgPntPntVertDist" | "sgLLDist" | "sgPntLineDist") { continue; }
+            if !param_value(b, j.saturating_sub(2)).is_some_and(|v| (v - *value).abs() <= 1e-12) { continue; }
+            let end = parameters.get(n + 1).map_or(e, |(at, _)| *at);
+            let h = if matches!(cls.as_str(), "sgLLDist" | "sgPntLineDist") {
+                legacy_dimension_lines(b, tags, *j, end, &raw_points, &order, sk, cls, *value)
+            } else {
+                legacy_dimension_points(b, tags, *j, end, &raw_points, &order, &sk.points, cls, *value)
+            };
+            if !h.is_empty() { *handles = h; }
         }
     }
     sk.dims = found.into_iter().map(|(nm, (cls, v, h))| Dim { name: nm, cls, value: v, handles: h }).collect();
@@ -3094,7 +3285,7 @@ fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) 
     }
     for i in 0..sk.arcs.len() {
         let edge = sk.arcs[i];
-        let hit = arcs.iter().position(|&(a, c, ctr)| (edge.0 == a && edge.1 == c || edge.0 == c && edge.1 == a) && edge.2 == ctr);
+        let hit = arcs.iter().position(|&(a, c, ctr)| (edge.0 == a && edge.1 == c || edge.0 == c && edge.1 == a) && (edge.2 == ctr || dist(edge.2, ctr) <= TOL));
         if let Some(n) = hit {
             for (key, token) in &old_curve_of {
                 if index(token, 'a', sk.arcs.len()) == Some(i) { aliases.insert(key.clone(), format!("a{}", n + 1)); }
@@ -3261,6 +3452,60 @@ mod tests {
         read_dimensions(&raw, &learned, &declared, &mut sk, 0, raw.len());
         assert_eq!(sk.dims[0].cls, "sgPntPntDist");
         assert_eq!(sk.dims[0].value, 0.0365125);
+    }
+
+    #[test]
+    fn legacy_points_require_matching_records_and_measure() {
+        let mut raw = b"prefix".to_vec();
+        for id in [0u16, 1] {
+            raw.extend(0x8228u16.to_le_bytes());
+            raw.extend(id.to_le_bytes());
+            raw.extend([0xff; 4]);
+        }
+        raw.extend([1u8, 0].repeat(3)); raw.extend([0; 4]);
+        let tags = [(0x8228, "sgPointHandle".to_string())].into();
+        let records = [(7, 0.0, 0.0, true), (11, 0.003, 0.004, true)];
+        let order = [7, 11];
+        let points = [(7, (0.0, 0.0)), (11, (0.003, 0.004))].into_iter().collect();
+        let read = |cls, value, end| legacy_dimension_points(&raw, &tags, 0, end, &records, &order, &points, cls, value);
+        let expected = [Handle { cls: "sgPointHandle".into(), id: 0 }, Handle { cls: "sgPointHandle".into(), id: 1 }];
+        assert_eq!(read("sgPntPntDist", 0.005, raw.len()), expected);
+        assert_eq!(read("sgPntPntHorDist", 0.003, raw.len()), expected);
+        assert_eq!(read("sgPntPntVertDist", 0.004, raw.len()), expected);
+        assert!(read("sgPntPntDist", 0.004, raw.len()).is_empty());
+        assert!(read("sgPntPntDist", 0.005, raw.len() - 1).is_empty());
+        let wrong_tags = [(0x8228, "sgLineHandle".to_string())].into();
+        assert!(legacy_dimension_points(&raw, &wrong_tags, 0, raw.len(), &records, &order, &points, "sgPntPntDist", 0.005).is_empty());
+        let mut missing = records; missing[1].3 = false;
+        assert!(legacy_dimension_points(&raw, &tags, 0, raw.len(), &missing, &order, &points, "sgPntPntDist", 0.005).is_empty());
+    }
+
+    #[test]
+    fn legacy_lines_require_one_measured_pair() {
+        let tags = [(0x8228, "sgPointHandle".to_string()), (0x8231, "sgLineHandle".to_string())].into();
+        let record = |a: (u16,u16), c: (u16,u16)| {
+            let mut b = Vec::new();
+            for (tag, id) in [a, c] {
+                b.extend(tag.to_le_bytes()); b.extend(id.to_le_bytes()); b.extend([0xff; 4]);
+            }
+            b.extend([1u8, 0].repeat(3)); b.extend([0; 4]);
+            b
+        };
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1,(0.0,0.0)), (2,(1.0,0.0)), (3,(0.0,0.005)), (4,(1.0,0.005))]);
+        sk.lines = vec![(1,2), (3,4)];
+        sk.curve_of.insert(("line".into(),1), "l1".into());
+        sk.curve_of.insert(("line".into(),3), "l2".into());
+        let raw = [(1,0.0,0.0,true)];
+        let b = record((0x8231,0),(0x8231,2));
+        assert_eq!(legacy_dimension_lines(&b, &tags, 0, b.len(), &raw, &[1], &sk, "sgLLDist", 0.005),
+                   [Handle { cls: "sgLineHandle".into(), id: 1 }, Handle { cls: "sgLineHandle".into(), id: 3 }]);
+        let b = record((0x8228,0),(0x8231,2));
+        assert_eq!(legacy_dimension_lines(&b, &tags, 0, b.len(), &raw, &[1], &sk, "sgPntLineDist", 0.005),
+                   [Handle { cls: "sgPointHandle".into(), id: 0 }, Handle { cls: "sgLineHandle".into(), id: 3 }]);
+        sk.points.extend([(5,(0.0,-0.005)), (6,(1.0,-0.005))]);
+        sk.lines.push((5,6)); sk.curve_of.insert(("line".into(),2), "l3".into());
+        assert!(legacy_dimension_lines(&b, &tags, 0, b.len(), &raw, &[1], &sk, "sgPntLineDist", 0.005).is_empty());
     }
 
     #[test]
@@ -3474,6 +3719,36 @@ mod tests {
     }
 
     #[test]
+    fn symmetric_reference_requires_two_dimensioned_pairs() {
+        let mut sk = Sketch::new("S", 0);
+        for (i, x) in [-0.25, 0.25, -0.175, 0.175].into_iter().enumerate() {
+            let (a, b) = (2 * i as u32 + 1, 2 * i as u32 + 2);
+            sk.points.insert(a, (x, 0.0));
+            sk.points.insert(b, (x, 0.4));
+            sk.lines.push(if i % 2 == 0 { (a, b) } else { (b, a) });
+            sk.curve_of.insert(("line".into(), i as u16 + 1), format!("l{}", i + 1));
+        }
+        sk.dims = [("D1", 0.25, 0, 1), ("D2", 0.5, 1, 2),
+                   ("D4", 0.175, 0, 3), ("D5", 0.35, 3, 4)].into_iter().map(|(name, value, a, b)| Dim {
+            name: name.into(), cls: "sgLLDist".into(), value,
+            handles: vec![Handle { cls: "sgLineHandle".into(), id: a }, Handle { cls: "sgLineHandle".into(), id: b }],
+        }).collect();
+        let mut incomplete = sk.clone();
+        incomplete.dims.pop();
+        recover_symmetric_dimension_lines(&mut incomplete);
+        assert_eq!(incomplete.lines.len(), 4);
+        recover_symmetric_dimension_lines(&mut sk);
+        assert_eq!(sk.curve_of.get(&("line".into(), 0)).map(String::as_str), Some("l5"));
+        assert_eq!(sk.construction, [4].into());
+        let (a, b) = sk.lines[4];
+        assert!(sk.points[&a].0.abs() < 1e-9);
+        assert!(hypot(sk.points[&a], sk.points[&b]) > 0.1);
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        crate::design::sketch_feature(&mut sk, 1, true);
+        assert_eq!(sk.params.len(), 4);
+    }
+
+    #[test]
     fn reference_line_recovers_from_orientation_and_intersection() {
         let mut sk = Sketch::new("S", 0);
         sk.points.extend([(1, (0.0, 0.0)), (2, (0.010, 0.0)), (3, (0.005, -0.001)), (4, (0.005, 0.001)), (5, (0.005, 0.004))]);
@@ -3583,6 +3858,57 @@ mod segment_tests {
         v
     }
 
+    #[test]
+    fn closed_profile_accepts_coincident_arc_centers_with_distinct_ids() {
+        fn point_at(id: u32, x: f64, y: f64) -> Vec<u8> {
+            let mut p = point(id);
+            let n = p.len();
+            p[n - 16..n - 8].copy_from_slice(&x.to_le_bytes());
+            p[n - 8..].copy_from_slice(&y.to_le_bytes());
+            p
+        }
+        fn segment(cid: u32, a: u16, c: u16, center: Option<u16>) -> Vec<u8> {
+            let mut p = point_at(cid, 0.0, 0.0);
+            p.truncate(p.len() - 18);
+            let k = p.len();
+            p.extend_from_slice(&a.to_le_bytes());
+            p.extend_from_slice(&c.to_le_bytes());
+            p.extend_from_slice(&1u16.to_le_bytes());
+            p.extend_from_slice(&[0; 26]);
+            if let Some(center) = center {
+                p[k + 20..k + 22].copy_from_slice(&center.to_le_bytes());
+                p[k + 22..k + 24].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            }
+            p
+        }
+        for delta in [0.0, 0.0001] {
+            let coords = [(11u32, 0.0, 0.0), (9, 1.0, 0.5), (10, -1.0, 0.5),
+                (12, -1.0, -0.5), (13, 1.0, -0.5), (3, delta, 0.0)];
+            let mut b = Vec::new();
+            let mut sk = Sketch::new("S", 0);
+            for (id, x, y) in coords {
+                b.extend(point_at(id, x, y));
+                sk.points.insert(id, (x, y));
+            }
+            for p in [segment(1, 2, 3, None), segment(2, 1, 4, None),
+                      segment(2, 1, 2, Some(0)), segment(3, 3, 4, Some(0))] {
+                b.extend(p);
+            }
+            sk.arcs = vec![(9, 10, 11), (12, 13, 3)];
+            sk.curve_of.insert(("arc".into(), 2), "a1".into());
+            sk.curve_of.insert(("arc".into(), 3), "a2".into());
+            recover_closed_record_profile(&b, &mut sk, 0, b.len());
+            if delta == 0.0 {
+                assert_eq!(sk.lines, [(10, 12), (9, 13)]);
+                assert_eq!(sk.arcs, [(9, 10, 11), (12, 13, 11)]);
+                assert_eq!(sk.srec_of.get(&("arc".into(), 3)).map(String::as_str), Some("a2"));
+            } else {
+                assert!(sk.lines.is_empty());
+                assert_eq!(sk.arcs, [(9, 10, 11), (12, 13, 3)]);
+                assert!(sk.srec_of.is_empty());
+            }
+        }
+    }
     fn triangle() -> Sketch {
         let mut sk = Sketch::new("Sketch1", 0);
         for (id, xy) in [(10u32, (0.0, 0.0)), (20, (10.0, 0.0)), (30, (5.0, 8.0)), (40, (5.0, 0.0)), (50, (5.0, 8.0))] {

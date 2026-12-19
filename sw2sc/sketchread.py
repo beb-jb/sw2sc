@@ -376,6 +376,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
     _recover_attachment_lines(b, sk, s, e)
+    _recover_symmetric_dimension_lines(sk)
     _recover_relation_lines(b, sk, s, e)
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
@@ -822,6 +823,117 @@ def _recover_dimension_lines(sk: Sketch) -> None:
         sk.curve_of[("line", hid)] = f"l{len(sk.lines)}"
 
 
+def _recover_symmetric_dimension_lines(sk: Sketch) -> None:
+    """Recover a construction reference corroborated by two dimensioned symmetric pairs.
+
+    The file may name an unrecorded line in two line-to-line dimensions. Require
+    each known line to have an independently dimensioned opposite line, and require
+    their midlines to agree. This creates a construction reference only.
+    """
+    tol = 1e-9
+
+    def dot(a, b):
+        return a[0]*b[0] + a[1]*b[1]
+
+    def line(h):
+        cid = sk.curve_of.get(('line', h), '')
+        if not cid.startswith('l') or not cid[1:].isdigit():
+            return None
+        i = int(cid[1:]) - 1
+        if not 0 <= i < len(sk.lines):
+            return None
+        a, b = sk.lines[i]
+        if a not in sk.points or b not in sk.points:
+            return None
+        p, q = sk.points[a], sk.points[b]
+        if not all(math.isfinite(v) for v in (*p, *q)) or math.dist(p, q) <= tol:
+            return None
+        return p, q
+
+    def handles(dim):
+        hs = dim[3]
+        if dim[1] != 'sgLLDist' or len(hs) != 2 or any(k != 'sgLineHandle' for k, _ in hs):
+            return None
+        a, b = (h for _, h in hs)
+        return (a, b) if a != b else None
+
+    missing = sorted({h for d in sk.dims if handles(d) for h in handles(d)
+                      if ('line', h) not in sk.curve_of})
+    for hid in missing:
+        if ('line', hid) in sk.srec_geom or any(('line', hid) in group
+                for _, groups in sk.relations for group in groups):
+            continue
+        uses = [d for d in sk.dims if ('sgLineHandle', hid) in d[3]]
+        if len(uses) < 2 or any(not handles(d) for d in uses):
+            continue
+        witnesses = []
+        for d in uses:
+            pair = handles(d)
+            other = pair[1] if pair[0] == hid else pair[0]
+            base = line(other)
+            distance = abs(d[2])
+            if base is None or not math.isfinite(distance) or distance <= tol:
+                break
+            p, q = base
+            length = math.dist(p, q)
+            normal = (-(q[1] - p[1]) / length, (q[0] - p[0]) / length)
+            offset = dot(normal, p)
+            opposites = []
+            for control in sk.dims:
+                cp = handles(control)
+                if (not cp or other not in cp or not math.isfinite(control[2])
+                        or abs(abs(control[2]) - 2*distance) > tol):
+                    continue
+                opposite = cp[1] if cp[0] == other else cp[0]
+                target = line(opposite)
+                if target is None:
+                    continue
+                r, s = target
+                dx, dy = s[0]-r[0], s[1]-r[1]
+                if abs(normal[0]*dx + normal[1]*dy) > 1e-9 * math.hypot(dx, dy):
+                    continue
+                if abs(abs(dot(normal, r)-offset) - 2*distance) <= tol:
+                    opposites.append(r)
+            witnesses.append((other, distance, base, normal, opposites))
+        if len(witnesses) != len(uses) or len({w[0] for w in witnesses}) < 2:
+            continue
+        first = witnesses[0]
+        if not first[4] or max(w[1] for w in witnesses) - min(w[1] for w in witnesses) <= tol:
+            continue
+        normal = first[3]
+        centers = []
+        # Compare all offsets in the first line's coordinate system, including reversed lines.
+        for opposite in first[4]:
+            center = (dot(normal, first[2][0]) + dot(normal, opposite)) / 2
+            if any(abs(center-old) <= tol for old in centers):
+                continue
+            def fits(witness):
+                _source, distance, base, direction, opposites = witness
+                offset = dot(normal, base[0])
+                cross = normal[0]*direction[1] - normal[1]*direction[0]
+                return (abs(cross) <= tol and abs(abs(offset-center)-distance) <= tol
+                        and any(abs(dot(normal, p) - (2*center-offset)) <= tol for p in opposites))
+            if all(fits(w) for w in witnesses):
+                centers.append(center)
+        if len(centers) != 1:
+            continue
+        # Do not change the file's point numbering when adding construction points.
+        if not sk.point_order:
+            sk.point_order = list(sk.points)
+        shift = centers[0] - dot(normal, first[2][0])
+        ids = []
+        for p in first[2]:
+            xy = (p[0] + shift*normal[0], p[1] + shift*normal[1])
+            pid = next((k for k, v in sk.points.items() if math.dist(v, xy) <= 1e-12), None)
+            if pid is None:
+                pid = max(sk.points, default=0) + 1
+                sk.points[pid] = xy
+            ids.append(pid)
+        sk.lines.append(tuple(ids))
+        sk.construction.add(len(sk.lines) - 1)
+        sk.curve_of[('line', hid)] = f'l{len(sk.lines)}'
+
+
 def _recover_dimension_circles(sk: Sketch) -> None:
     """Recover a diameter dimension whose missing construction circle is fixed by two intersections."""
     P = dict(sk.points)
@@ -1185,7 +1297,8 @@ def _recover_closed_record_profile(b: bytes, sk: Sketch, s: int, e: int) -> None
                 return
             edge = sk.arcs[i]
             hit = next((n for n, (a, c, ctr) in enumerate(arcs)
-                        if {edge[0], edge[1]} == {a, c} and edge[2] == ctr), None)
+                        if {edge[0], edge[1]} == {a, c} and (edge[2] == ctr or
+                            math.dist(sk.points[edge[2]], sk.points[ctr]) <= TOL)), None)
             if hit is not None:
                 aliases[key] = f"a{hit + 1}"
             elif i in sk.construction_arcs:
@@ -1539,6 +1652,87 @@ def _attachment_lines(b: bytes, s: int, e: int, v: float) -> list:
     return out
 
 
+_LEGACY_DIM_POINTS = re.compile(
+    rb'((?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff\xff\xff\xff){2})'
+    rb'\x01\x00\x01\x00\x01\x00\x00\x00\x00\x00')
+
+
+def _legacy_dimension_points(b, tags, j, end, raw_points, order, points, cls, value):
+    """Older dimensions can write two 8-byte point references followed by a flag trailer.
+
+    Accept their record positions only when both point records and the saved measure
+    agree with the sketch. The ordinary 12-byte handle reader remains independent.
+    """
+    m = _LEGACY_DIM_POINTS.search(b, j, min(end, j + 110))
+    if not m:
+        return []
+    ids = []
+    for k in range(m.start(1), m.end(1), 8):
+        if tags.get(struct.unpack_from('<H', b, k)[0]) not in ('sgSketch', 'sgPointHandle'):
+            return []
+        h = struct.unpack_from('<H', b, k + 2)[0]
+        if h >= len(raw_points) or not raw_points[h][4]:
+            return []
+        _kind, pid, x, y, _located = raw_points[h]
+        candidates = [i for i, q in enumerate(order) if q == pid and q in points
+                      and math.dist(points[q], (x, y)) < 1e-12]
+        if len(candidates) != 1:
+            return []
+        ids.append(candidates[0])
+    pa, pb = (points[order[i]] for i in ids)
+    dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+    measure = (math.hypot(dx, dy) if cls == 'sgPntPntDist' else abs(dx)
+               if cls == 'sgPntPntHorDist' else abs(dy))
+    return [('sgPointHandle', i) for i in ids] if abs(measure - value) < 1e-9 else []
+
+
+def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
+    """Resolve older line references only when one recorded pair fits the measure."""
+    m = _LEGACY_DIM_POINTS.search(b, j, min(end, j + 110))
+    if not m:
+        return []
+    refs = [(tags.get(struct.unpack_from('<H', b, k)[0]), struct.unpack_from('<H', b, k + 2)[0])
+            for k in range(m.start(1), m.end(1), 8)]
+
+    def lines(h):
+        for hid in (h, h + 1):
+            cid = sk.curve_of.get(('line', hid), '')
+            if cid.startswith('l') and cid[1:].isdigit() and 0 < int(cid[1:]) <= len(sk.lines):
+                a, c = sk.lines[int(cid[1:]) - 1]
+                if a in sk.points and c in sk.points:
+                    yield hid, cid, sk.points[a], sk.points[c]
+
+    matches = {}
+    if cls == 'sgLLDist' and all(kind == 'sgLineHandle' for kind, _h in refs):
+        for h1, c1, a, b1 in lines(refs[0][1]):
+            for h2, c2, c, d in lines(refs[1][1]):
+                u, v = (b1[0] - a[0], b1[1] - a[1]), (d[0] - c[0], d[1] - c[1])
+                lu, lv = math.hypot(*u), math.hypot(*v)
+                if c1 == c2 or not lu or not lv or abs(u[0]*v[1] - u[1]*v[0]) > 1e-9*lu*lv:
+                    continue
+                distance = abs((a[0] - c[0])*v[1] - (a[1] - c[1])*v[0]) / lv
+                if abs(distance - abs(value)) < 1e-9:
+                    matches.setdefault((c1, c2), [('sgLineHandle', h1), ('sgLineHandle', h2)])
+    elif cls == 'sgPntLineDist' and refs[0][0] in ('sgSketch', 'sgPointHandle') and refs[1][0] == 'sgLineHandle':
+        h = refs[0][1]
+        if h >= len(raw_points) or not raw_points[h][4]:
+            return []
+        _kind, pid, x, y, _located = raw_points[h]
+        positions = [i for i, q in enumerate(order) if q == pid and q in sk.points
+                     and math.dist(sk.points[q], (x, y)) < 1e-12]
+        if len(positions) != 1:
+            return []
+        pos = positions[0]
+        p = sk.points[order[pos]]
+        for hid, cid, a, c in lines(refs[1][1]):
+            dx, dy = c[0] - a[0], c[1] - a[1]
+            length = math.hypot(dx, dy)
+            distance = abs((p[0] - a[0])*dy - (p[1] - a[1])*dx) / length if length else -1
+            if abs(distance - value) < 1e-9:
+                matches.setdefault(cid, [('sgPointHandle', pos), ('sgLineHandle', hid)])
+    return next(iter(matches.values())) if len(matches) == 1 else []
+
+
 def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list) -> list:
     later = [at for at, _nm in parameters if at > j]
     if later:
@@ -1641,6 +1835,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         found[nm] = (cls, v, _dimension_handles(b, tags, j, end, parameters))
     order = sk.point_order or list(sk.points)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P"]
+    has_raw_points = bool(raw_points)
     if not raw_points:
         raw_points = [("P", pid, *sk.points[pid], True) for pid in order]
     for j, nm in parameters:
@@ -1788,6 +1983,22 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         measure = math.hypot(dx, dy) if cls == "sgPntPntDist" else abs(dx) if cls == "sgPntPntHorDist" else abs(dy)
         if abs(measure - v) < 1e-9:
             found[nm] = (cls, v, [("sgPointHandle", candidates[0]) for candidates in positions])
+    if has_raw_points:
+        for n, (j, nm) in enumerate(parameters):
+            if nm not in found:
+                continue
+            cls, value, handles = found[nm]
+            if handles or cls not in ('sgPntPntDist', 'sgPntPntHorDist', 'sgPntPntVertDist', 'sgLLDist', 'sgPntLineDist'):
+                continue
+            v = _param_value(b, max(0, j - 2))
+            if v is None or abs(v - value) > 1e-12:
+                continue
+            end = parameters[n + 1][0] if n + 1 < len(parameters) else e
+            h = (_legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value)
+                 if cls in ('sgLLDist', 'sgPntLineDist') else
+                 _legacy_dimension_points(b, tags, j, end, raw_points, order, sk.points, cls, value))
+            if h:
+                found[nm] = (cls, value, h)
     sk.dims = [(nm, cls, v, h) for nm, (cls, v, h) in found.items()]
 
 
@@ -1932,6 +2143,21 @@ _FACE_REF = re.compile(rb"([\x00-\xff][\x80-\xff])\x00\x00([\x00-\xff][\x80-\xff
 _RESULT = ("moCompEdge_c", "edgeRadiusObject_c", "moCompFace_c")
 
 
+def _end_face_tags(refs, tags):
+    """Include an unresolved end-face class when its records match a named end class.
+
+    Some streams use both a locally declared end-face class and an earlier class
+    number. The latter is accepted only when every occurrence has a value and
+    trailing word also observed for the declared end class.
+    """
+    named = {t for t, *_ in refs if tags.get(t) == "moEndFaceSurfIdRep_c"}
+    signatures = {(v, nxt) for t, _fd, v, nxt, *_ in refs if t in named and v in (0, 1) and nxt == 0}
+    unknown = {t for t, *_ in refs if t not in tags}
+    inconsistent = {t for t, _fd, v, nxt, *_ in refs if (v, nxt) not in signatures}
+    named.update(unknown - inconsistent)
+    return named
+
+
 def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int, s0: int | None = None) -> list:
     """The edges a fillet rounds. Each edge is named by four face references: the two faces
     that meet there, then the two at its ends. A face reference: class tag, 2 zero bytes, a
@@ -2001,7 +2227,7 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     # which class tag is the end face: by name where this stream defines the class, else the tag
     # whose references are all 0 or 1 (a sketch entity's number runs higher)
     tags = _class_tags(recs)
-    named = {t for t, *_r in refs if tags.get(t) == "moEndFaceSurfIdRep_c"}
+    named = _end_face_tags(refs, tags)
     if not named:
         small = {t for t, *_r in refs} - {t for t, _fd, v, _n, _o in refs if v > 1}
         named = small if len(small) == 1 else {t for t, _fd, v, nxt, _o in refs if v in (0, 1) and nxt < 16}
@@ -2355,11 +2581,96 @@ def revolve_axis_options(sk: Sketch) -> list[dict]:
             [{"type": "sketch_line", "curve": c} for c in sorted(in_loops)])
 
 
-def profile_loops(sk: Sketch, skip=frozenset()) -> list[list[str]]:
+def _outer_line_loops(sk: Sketch):
+    """Outer boundaries of planar line networks with internal dividing lines.
+
+    The ordinary loop reader stops at a junction. For a fully located,
+    non-crossing network, walk both sides of every line and retain the
+    exterior face of each component. The caller tries this as an alternative
+    profile and checks the resulting solid.
+    """
+    if sk.arcs or sk.circles or len(sk.lines) > 128:
+        return None
+    points, edges, adjacent = {}, {}, {}
+    for i, (a, b) in enumerate(sk.lines):
+        if i in sk.construction:
+            continue
+        if a not in sk.points or b not in sk.points:
+            return None
+        u, v = (tuple(round(c, 9) for c in sk.points[p]) for p in (a, b))
+        if u == v or (u, v) in edges or (v, u) in edges:
+            return None
+        points[u], points[v] = sk.points[a], sk.points[b]
+        edges[u, v] = edges[v, u] = f"l{i + 1}"
+        adjacent.setdefault(u, []).append(v)
+        adjacent.setdefault(v, []).append(u)
+    if not any(len(v) > 2 for v in adjacent.values()) or any(len(v) < 2 for v in adjacent.values()):
+        return None
+    # Crossing or overlapping lines need intersection records before a planar
+    # face walk can identify their boundaries.
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    segments = [(a, b) for a, ns in adjacent.items() for b in ns if a < b]
+    for i, (a, b) in enumerate(segments):
+        for c, d in segments[i + 1:]:
+            shared = {a, b} & {c, d}
+            if shared:
+                p = next(iter(shared))
+                q, r = next(iter({a, b} - shared)), next(iter({c, d} - shared))
+                if abs(cross(p, q, r)) < 1e-18 and sum((q[k] - p[k]) * (r[k] - p[k]) for k in range(2)) > 0:
+                    return None
+            elif (max(a[0], b[0]) >= min(c[0], d[0]) and max(c[0], d[0]) >= min(a[0], b[0])
+                  and max(a[1], b[1]) >= min(c[1], d[1]) and max(c[1], d[1]) >= min(a[1], b[1])
+                  and cross(a, b, c) * cross(a, b, d) <= 0 and cross(c, d, a) * cross(c, d, b) <= 0):
+                return None
+    for p, ns in adjacent.items():
+        ns.sort(key=lambda q: math.atan2(q[1] - p[1], q[0] - p[0]))
+    visited, faces = set(), []
+    for a, b in edges:
+        if (a, b) in visited:
+            continue
+        ring, u, v = [], a, b
+        while (u, v) not in visited:
+            visited.add((u, v))
+            ring.append((u, v))
+            ns = adjacent[v]
+            u, v = v, ns[(ns.index(u) - 1) % len(ns)]
+        if (u, v) != (a, b):
+            return None
+        area = sum(x[0] * y[1] - y[0] * x[1] for x, y in ring) / 2
+        faces.append((ring, area))
+    # A connected component's exterior has the opposite orientation to its
+    # bounded faces. Group faces by their connected vertices.
+    components, seen = [], set()
+    for p in adjacent:
+        if p in seen:
+            continue
+        component, todo = set(), [p]
+        while todo:
+            q = todo.pop()
+            if q in component:
+                continue
+            component.add(q)
+            todo.extend(adjacent[q])
+        seen.update(component)
+        components.append(component)
+    result = []
+    for component in components:
+        candidates = [(ring, area) for ring, area in faces if ring[0][0] in component]
+        ring, area = max(candidates, key=lambda item: abs(item[1]))
+        if abs(area) < 1e-18 or len({a for a, _ in ring}) != len(ring):
+            return None
+        result.append(([edges[a, b] for a, b in ring], [points[a] for a, _ in ring]))
+    return result
+
+
+def profile_loops(sk: Sketch, skip=frozenset(), outer=False) -> list[list[str]]:
     """The loops to extrude: those nested inside an even number of others (outlines and islands);
     the loops inside them are holes, as SolidWorks extrudes a sketch. Loops using a curve in
     `skip` are left out before the nesting is worked out."""
-    loops = [lp for lp in _loops(sk) if not skip.intersection(lp[0])]
+    boundaries = _outer_line_loops(sk) if outer else None
+    loops = [lp for lp in (boundaries if boundaries is not None else _loops(sk)) if not skip.intersection(lp[0])]
     out = []
     for ids, poly in loops:
         # test a point just inside the loop next to one of its edges: a corner can lie on another

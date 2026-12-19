@@ -147,6 +147,25 @@ pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
             }
         }
     }
+    // Old streams can lose the class number for a plane. Its named record still
+    // carries the seven-zero tail, flag and feature id. Keep numbered records first.
+    let tag = [0xff, 0xfe, 0xff];
+    let mut at = find_in(b, &tag, 0, b.len());
+    while let Some(i) = at {
+        if i + 4 > b.len() { break; }
+        let tail = i + 4 + 2 * b[i + 3] as usize;
+        if tail - i <= 80 {
+            if let Some(bytes) = b.get(tail..tail + 10) {
+                if bytes[..7] == [0; 7] && matches!(bytes[7], 0x40 | 0xc0) {
+                    let id = u16_at(bytes, 8) as u32;
+                    by_id.entry(id).or_insert_with(|| {
+                        triads(b, tail, tail + 700).next().map_or((FRONT, [0.0; 3]), |t| frame_at(b, t))
+                    });
+                }
+            }
+        }
+        at = find_in(b, &tag, i + 3, b.len());
+    }
     if by_id.is_empty() {
         by_id = standard_planes_by_name(b);
     }
@@ -240,6 +259,33 @@ pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
         && origin.iter().all(|c| c.abs() < 100.0))
     {
         return None;
+    }
+    if dot(&x, &normal).abs() >= 1e-6 {
+        // The stored axes can describe a different orientation from the face normal.
+        // Project their directions onto the face to obtain valid sketch candidates.
+        if dot(&x, &z).abs() >= 1e-6 || dot(&y, &z).abs() >= 1e-6 {
+            return None;
+        }
+        let norm = dot(&normal, &normal).sqrt();
+        let n = normal.map(|c| c / norm);
+        let mut frames: Vec<Frame> = Vec::new();
+        for axis in [x, z, y] {
+            let d = dot(&axis, &n);
+            let projected = [axis[0] - d * n[0], axis[1] - d * n[1], axis[2] - d * n[2]];
+            let length = dot(&projected, &projected).sqrt();
+            if length < 0.5 {
+                continue;
+            }
+            let direction = projected.map(|c| c / length);
+            if frames.iter().any(|(frame, _)| dot(&direction, &frame[0]).abs() > 1.0 - 1e-6) {
+                continue;
+            }
+            for sign in [1.0, -1.0] {
+                let u = direction.map(|c| sign * c);
+                frames.push(([u, cross(&n, &u), n], origin));
+            }
+        }
+        return if frames.is_empty() { None } else { Some(Got::Many(frames)) };
     }
     let n = normal;
     if dot(&x, &n).abs() > 1e-6 {
@@ -533,6 +579,53 @@ pub fn sketch_plane(b: &[u8], recs: &[Record], k: usize, by_id: &ById, by_off: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn face_frame_projects_stored_axes_onto_the_face() {
+        fn record(normal: [f64; 3], z: [f64; 3]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for c in [0.1, 0.2, 0.3].into_iter().chain(normal) {
+                b.extend(c.to_le_bytes());
+            }
+            b.push(1);
+            for c in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().chain(z) {
+                b.extend(c.to_le_bytes());
+            }
+            b
+        }
+        let z = [0.0, 0.0, 1.0];
+        let super::Got::Many(frames) = super::face_frame_at(&record([-1.0, 0.0, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], ([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [0.1, 0.2, 0.3]));
+        let t = 0.5_f64.sqrt();
+        let super::Got::Many(oblique) = super::face_frame_at(&record([t, t, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        for (axes, _) in frames.iter().chain(&oblique) {
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!(super::dot(&axes[a], &axes[b]).abs() < 1e-9);
+            }
+            for a in axes {
+                assert!((super::dot(a, a) - 1.0).abs() < 1e-9);
+            }
+        }
+        assert!(matches!(super::face_frame_at(&record([0.0, 0.0, 1.0], z), 0), Some(super::Got::One(_))));
+        assert!(super::face_frame_at(&record([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0).is_none());
+        assert!(super::face_frame_at(&record([f64::NAN, 0.0, 0.0], z), 0).is_none());
+    }
+
+    #[test]
+    fn recovers_a_named_plane_when_its_class_was_not_numbered() {
+        let mut b = vec![0xff, 0xfe, 0xff, 1, b'P', 0];
+        b.extend([0u8; 7]);
+        b.push(0x40);
+        b.extend(73u16.to_le_bytes());
+        let axes: [f64; 12] = [0.6, 0.8, 0.0, -0.8, 0.6, 0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3];
+        for x in axes { b.extend(x.to_le_bytes()); }
+        b.push(0);
+        let (ids, _) = super::plane_frames(&b, &[]);
+        assert_eq!(ids.get(&73), Some(&([[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]], [0.1, 0.2, 0.3])));
+    }
+
     #[test]
     fn plane_record_flag_then_bare_minus_one() {
         let mut b = vec![0x16, 0x81, 0x83, 0x80, 0x02, 0x00];

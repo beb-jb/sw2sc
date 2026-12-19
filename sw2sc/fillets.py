@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import itertools
 import os
 import re
 import subprocess
@@ -79,7 +80,7 @@ def body_faces(design: dict, cli: str, tmp: str) -> list | None:
     return [face for r in (res if isinstance(res, list) else []) for face in r.get("faces", [])]
 
 
-def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None) -> list | None:
+def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, records: list | None = None) -> list | None:
     """Every edge of the design's bodies: (faces, mid point, name). `raw` gets every edge as
     (mid point, name), those whose faces aren't read too (a hole's bore, `F4:bore:side:2`)."""
     from .verify import past_deadline
@@ -108,12 +109,66 @@ def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None) -> lis
     edges = []
     for r in res if isinstance(res, list) else []:
         for e in r.get("edges", []):
+            if records is not None:
+                records.append(e)
             if raw is not None and e.get("mid") is not None:
                 raw.append((e["mid"], e.get("name")))
             fc = _faces(e.get("name"))
             if fc:
                 edges.append((fc, e["mid"], e["name"]))
     return edges
+
+
+def _inherited_edge_sets(fillet, design_id, sc, records, selected):
+    """Offer edges inherited from an earlier feature at an extrude's end.
+
+    A cut can meet the old body's boundary. The file may name both faces of
+    that edge through the cut, while the rebuilt body retains the older side.
+    The endpoint references and the prefix's actual vertices bound the search.
+    """
+    if len(fillet.edges) != len(fillet.edge_ends) or len(selected) != len(fillet.edges):
+        return []
+    special = []
+    for i, ((a, b), (c, d)) in enumerate(zip(fillet.edges, fillet.edge_ends)):
+        if (a[0] != b[0] and {a[0], b[0]} == {"end", "side"} and a[1] == b[1]
+                and c[0] == d[0] == "side" and c[1] == d[1] != a[1]
+                and a[1] in design_id and c[1] in design_id and design_id[c[1]] < design_id[a[1]]):
+            special.append((i, design_id[a[1]], design_id[c[1]]))
+    if not special or len({(a, b) for _, a, b in special}) != 1:
+        return []
+    target, older = special[0][1:]
+    indices = {i for i, _, _ in special}
+    regular = [v for i, v in enumerate(selected) if i not in indices]
+    if not regular or len({n for _, n in regular}) != len(regular):
+        return []
+    if len({n for _, n in selected}) == len(selected):
+        return []  # the ordinary solution already names distinct edges
+    by_name = {n: fc for fc, _mid, n in sc}
+    ends = {f for i in indices for f in by_name.get(selected[i][1], ()) if f[0] == "end" and f[1] == target}
+    if len(ends) != 1:
+        return []
+    end = next(iter(ends))
+    by_record = {e.get("name"): e for e in records}
+    vertices = [tuple(by_record[n][k]) for _, n in regular if n in by_record
+                for k in ("start", "end") if by_record[n].get(k)]
+    if not vertices:
+        return []
+    candidates = []
+    for fc, mid, name in sc:
+        if end not in fc or not any(f[0] == "side" and f[1] == older for f in fc):
+            continue
+        e = by_record.get(name, {})
+        hits = sum(any(math.dist(e[k], v) <= 1e-5 for v in vertices) for k in ("start", "end") if e.get(k))
+        if hits:
+            candidates.append((hits, e.get("length", float("inf")), name, mid))
+    candidates.sort(key=lambda e: (e[0] != 1, e[1], e[2]))
+    out = []
+    for subset in itertools.islice(itertools.combinations(candidates[:24], len(special)), 8):
+        replacement = iter((mid, name) for _hits, _length, name, mid in subset)
+        edges = [next(replacement) if i in indices else v for i, v in enumerate(selected)]
+        if len({n for _, n in edges}) == len(edges):
+            out.append((edges, []))  # face assignments must be resolved again for later features
+    return out
 
 
 def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, known: list | None = None,
@@ -272,7 +327,8 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     it), each with the assignments of SolidWorks faces that reach it. Smooth edges (an arc running on
     from a line) are no fillet's: they are left out."""
     raw: list = []
-    sc = body_edges(prefix, cli, tmp, raw)
+    records: list = []
+    sc = body_edges(prefix, cli, tmp, raw, records)
     if not sc:
         return []
     every = sc
@@ -289,6 +345,10 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
     blends = {f["id"]: f["edge_names"] for f in prefix["features"] if f.get("type") == "fillet"}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
+    extra = list(itertools.islice((candidate for edges, _maps in out
+                                  for candidate in _inherited_edge_sets(fillet, design_id, sc, records, edges)), 8))
+    if extra:
+        out = extra + out
     def off_axis(m, p, d):
         w = [m[k] - p[k] for k in range(3)]
         t = sum(w[k] * d[k] for k in range(3))

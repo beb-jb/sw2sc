@@ -187,10 +187,36 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
-- Require geometric evidence before accepting a rebuilt solid. Matching volume,
-  area, bounds and centre of mass can hide different hole placements. Native
-  checks use two-way differences or exact face comparison when a difference
-  is unavailable, and the plugin checks faces on its read-only host.
+
+- Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
+  frames by reference edges and try recorded hole placements before singleton point sets.
+- Match angular sketch dimensions across reversed line orders and rays. Require unique parallel sources for sketch offset partners in Python and Rust.
+- Recover a missing construction line for line-distance dimensions when two independently dimensioned symmetric pairs establish the same midline. Both readers apply the same checks.
+- Retain independently verified straight 3D sketch segments when an unrelated point record is damaged. Lines named by a damaged record remain unresolved.
+- Prefer a body-move transform after a preceding frame and skip non-finite candidates in both readers. Preserve a sole one-metre translation when its meaning is ambiguous.
+- Restore the original Rust curve mapping after repeated dimension handles and support Python reader and writer imports in either order.
+- Distinguish line-directed Move Face records from offsets, exclude the direction reference from selected faces and try bounded orthogonal planar translations. Unmatched complete solids remain pending.
+- Retain inverse-translation alternatives for recorded sketch rotations in Python and Rust. The full rebuild check decides which frame to use.
+- Recognize a recorded official SolidCraft release when its executable hash and tag match the clean checkout. Discover portable release layouts alongside configured and installed CLIs.
+- Prefer a SolidCraft CLI that matches the checkout version and flag builds from a different checkout as stale.
+- Retain uniquely paired sketch offsets along open paths with straight end caps in Python and Rust. Successfully written offsets are no longer reported as skipped by Python.
+- Evaluate a feature prefix without solving later sketches, so later sketch failures cannot block earlier face searches.
+- Retain distinct source face references for offset Move Face operations and try bounded planar candidates in Python and Rust. Unmatched rebuilds remain pending.
+- Try the named extrude operation first when its recorded class disagrees, while retaining the class operation as a fallback.
+- Try bounded analytic curved-face candidates for explicit surface ends and preserve the recorded offset as a model parameter.
+- Match sheet-metal base flange and flat-pattern record handling across Python and Rust.
+- Recover older point and line sketch dimensions when their short references and saved measures agree.
+- Recover a uniquely measured circle or arc dimension in Rust when its handle is unresolved, matching the Python writer.
+- Try planar draft sides and a neutral end from different earlier extrudes, including blind extrude ends that have been consumed by later features.
+- Try the exterior of a divided straight-line sketch and bounded planar draft selections from the same earlier extrude. Both remain subject to the full geometry check.
+- Recover inherited fillet edges where a cut meets an earlier side, reject unchanged cuts, and search alternative sketch frames. CTC 01 now rebuilds with its editable feature tree.
+- Match shifted sketch relation handles across Python and Rust using the sketch's geometric evidence.
+- Try recorded non-origin hole placements when a placement sketch also contains an origin.
+- Keep unresolved features and incomplete sketches out of the completed rebuild count.
+- Recover named plane records when class numbering drifts and retain verified 3D sketch line handles.
+- Exclude construction and unverified segments from 3D sketch wires using their segment records.
+- Restrict unnamed imported-body partitions to standalone imports without later modeling operations.
+- Recover uniquely measured point-to-line dimensions and retain variable-fillet record evidence.
 - Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
 - Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
 - Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).

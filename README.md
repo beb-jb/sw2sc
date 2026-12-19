@@ -4,6 +4,9 @@ Converts SolidWorks part (`.sldprt`) and assembly (`.sldasm`) files into
 [SolidCraft](https://github.com/tangency-labs/solidcraft) designs (`.solidcraft`),
 keeping the model **structure**.
 
+Development links [Roadmap](ROADMAP.md) · [Working log](docs/development-status.md) ·
+[Open issues and investigations](ISSUES.md)
+
 * **Clean-room.** Reads the files directly. It does not use the SolidWorks API or
   SDK, needs no SolidWorks licence, and contains no proprietary code. File layouts
   come from public specifications (Microsoft MS-CFB and MS-OLEPS, the Office

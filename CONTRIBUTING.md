@@ -50,7 +50,8 @@ python plugin/tools/compare_designs.py <folders...>
 
 ## 5. Keep the logs
 
-Each change adds an entry to `logs/working-log.md` (what was wrong, how it was found, what changed,
-the results) and a line to the `[Unreleased]` section of `CHANGELOG.md`. Open items go in
+Each change adds a sanitized entry to [the working log](docs/development-status.md) with the
+problem, investigation, change and results. Keep detailed local records in `logs/working-log.md`
+when available. Add a line to the `[Unreleased]` section of `CHANGELOG.md`. Open items go in
 `ISSUES.md` with an ID. The logs are how the next person avoids redoing your work: write what you
 tried that didn't work too.

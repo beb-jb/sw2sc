@@ -126,6 +126,31 @@ pub fn next_spans(
     out
 }
 
+/// Distinct analytic curved-face picks for an explicit surface or offset end.
+/// The normal rebuild comparison verifies each candidate against the reference.
+pub fn curved_face_points(f: &Feature, faces: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    if !matches!(f.end_type, Some(4 | 5)) {
+        return Vec::new();
+    }
+    let mut points = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for face in faces {
+        if !matches!(face["surface_type"].as_str(), Some("cylinder" | "cone" | "sphere" | "torus")) {
+            continue;
+        }
+        let Some(p) = face["point"].as_array().filter(|p| p.len() == 3) else { continue; };
+        let Some(values) = p.iter().map(|x| x.as_f64().filter(|v| v.is_finite())).collect::<Option<Vec<_>>>() else { continue; };
+        let key: Vec<u64> = values.iter().map(|v| {
+            let rounded = (v * 1e9).round();
+            if rounded == 0.0 { 0 } else { rounded.to_bits() }
+        }).collect();
+        if !seen.insert(key) { continue; }
+        points.push(face["point"].clone());
+        if points.len() == 8 { break; }
+    }
+    points
+}
+
 /// Positive lengths along either direction of the selected sketch normal.
 pub fn target_spans(
     f: &Feature,

@@ -13,6 +13,8 @@ pub mod planes;
 pub mod read;
 pub mod sketch;
 mod sources;
+pub mod spatial;
+
 
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -197,6 +199,8 @@ pub struct Sketch {
     pub point_order: Vec<u32>,
     /// (point id, point id)
     pub lines: Vec<(u32, u32)>,
+    /// Model-space line handles of a 3D sketch, in metres.
+    pub spatial_lines: Vec<spatial::SpatialLine>,
     /// Indices into lines of construction lines.
     pub construction: BTreeSet<usize>,
     /// Indices into arcs retained as dimension references.
@@ -396,6 +400,12 @@ pub struct Feature {
     pub fid: u32,
     /// A fillet's radius, a chamfer's distance.
     pub radius_mm: Option<f64>,
+    /// Named radii read from a variable fillet. The converter currently writes one radius per fillet.
+    pub variable_radii_mm: Vec<(String, f64)>,
+    /// The fillet's own face number for each decoded edge, in record order.
+    pub variable_edge_ids: Vec<u32>,
+    /// Repeated model-space points accompanying the named radii, in metres.
+    pub variable_radius_points: Vec<(String, [f64; 3])>,
     /// A chamfer's angle (None: its second distance is chamfer_mm2).
     pub chamfer_deg: Option<f64>,
     pub chamfer_mm2: Option<f64>,
@@ -454,8 +464,14 @@ pub struct Feature {
     pub round_axes: Vec<([f64; 3], [f64; 3], f64)>,
     /// A draft's angle (degrees).
     pub draft_deg: Option<f64>,
-    /// A move face's offset distance (mm).
+    /// Earlier side source id, side count, and neutral-end source id.
+    pub draft_selection: Option<(u32, usize, u32)>,
+    /// Source feature, face number, and whether it is an extrusion end.
+    pub move_selection: Vec<(u32, u32, bool)>,
+    /// A move face's distance (mm).
     pub move_mm: Option<f64>,
+    /// The record names a line direction for a translation.
+    pub move_translation: bool,
     /// A draft's / move face's: the part's own flat faces, (normal, point mm).
     pub final_planes: Vec<([f64; 3], [f64; 3])>,
     /// A sheet-metal rule's values: thickness, bend_radius (mm), k_factor.

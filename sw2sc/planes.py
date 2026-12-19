@@ -99,6 +99,11 @@ def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
 _NAME_TAG = bytes((0xFF, 0xFE, 0xFF))
 
 
+def inverse_rotation_origin(frame, translation):
+    """Express the inverse translation of a recorded rigid transform in its frame."""
+    return tuple(-sum(a * b for a, b in zip(row, translation)) for row in frame)
+
+
 def _standard_planes_by_name(b: bytes) -> dict:
     """Where no plane object is numbered (the stream's numbering drifts): the three standard
     planes by their named records alone (`FF FE FF` name, 7 zero bytes, flag 0x40/0xC0, u16 id),
@@ -143,6 +148,29 @@ def _face_frame_at(b: bytes, s0: int):
     if not (unit(x) and unit(y) and unit(z) and unit(normal) and abs(sum(p * q for p, q in zip(x, y))) < 1e-6
             and all(abs(c) < 100 for c in origin)):
         return None
+    dot = lambda a, c: sum(p * q for p, q in zip(a, c))  # noqa: E731
+    if abs(dot(x, normal)) >= 1e-6:
+        # The stored axes can describe a different orientation from the face normal.
+        # Project each stored direction onto the face and let the rebuild distinguish
+        # the possible sketch orientations. An axis along the normal has no projection.
+        if abs(dot(x, z)) >= 1e-6 or abs(dot(y, z)) >= 1e-6:
+            return None
+        n = tuple(c / math.sqrt(dot(normal, normal)) for c in normal)
+        out = []
+        for axis in (x, z, y):
+            projected = tuple(p - dot(axis, n) * q for p, q in zip(axis, n))
+            length = math.sqrt(dot(projected, projected))
+            if length < 0.5:
+                continue
+            direction = tuple(c / length for c in projected)
+            if any(abs(dot(direction, frame[0][0])) > 1 - 1e-6 for frame in out):
+                continue
+            for sign in (1.0, -1.0):
+                u = tuple(sign * c for c in direction)
+                v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2],
+                     n[0] * u[1] - n[1] * u[0])
+                out.append(((u, v, n), origin))
+        return out or None
     n = normal
     y2 = (n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0])
     first = ((x, y2, n), origin)
