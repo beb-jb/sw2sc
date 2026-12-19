@@ -176,6 +176,46 @@ fn k6(x: Option<f64>) -> i64 {
     (round(x.unwrap_or(0.0), 6) * 1e6).round() as i64
 }
 
+/// A solid the search has had: its volume, area and box, and where its mass sits. Two are the
+/// same where those are and their centres of mass lie within what `verify::same` allows (a
+/// mirrored candidate is another solid; one a hair off isn't worth a search of its own).
+#[derive(Clone, Debug)]
+struct GeoKey {
+    volume: i64,
+    area: i64,
+    bounds: Vec<i64>,
+    com: Option<[f64; 3]>,
+    tol: f64,
+}
+
+impl PartialEq for GeoKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.volume == o.volume
+            && self.area == o.area
+            && self.bounds == o.bounds
+            && match (self.com, o.com) {
+                (Some(a), Some(b)) => (0..3).all(|k| (a[k] - b[k]).abs() <= self.tol.max(o.tol)),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
+impl GeoKey {
+    /// The same volume, area and box, wherever the mass sits.
+    fn same_but_mass(&self, o: &Self) -> bool {
+        self.volume == o.volume && self.area == o.area && self.bounds == o.bounds
+    }
+}
+
+fn geometry_key(r: &Eval) -> GeoKey {
+    let bounds = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|v| k6(Some(*v)))).collect();
+    let size = match (r.lo, r.hi) {
+        (Some(lo), Some(hi)) => (0..3).map(|k| hi[k] - lo[k]).fold(f64::NEG_INFINITY, f64::max).max(1.0),
+        _ => 1.0,
+    };
+    GeoKey { volume: k6(r.volume), area: k6(r.area), bounds, com: r.com, tol: REL * size }
+}
+
 impl Ctx<'_> {
     fn late(&mut self) -> bool {
         if self.out.gave_up.is_some() {
@@ -2284,7 +2324,7 @@ pub fn face_moves(f: &Feature, faces: &[Value], lo: Option<[f64; 3]>, hi: Option
 /// Try a pick for step i: build up to the feature, and go on with it when it is a new solid that
 /// can still become the part. Returns true to stop.
 #[allow(clippy::too_many_arguments)]
-fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, seen: &mut Vec<(i64, i64, Vec<i64>)>, reach: bool, sink: &mut Sink) -> bool {
+fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, seen: &mut Vec<GeoKey>, reach: bool, sink: &mut Sink) -> bool {
     let f = &sh.order[i];
     let (_d, r) = ctx.prefix(choices, &p2, &f.name.clone());
     go_on(ctx, sh, i, choices, p2, r, seen, reach, sink)
@@ -2391,7 +2431,7 @@ fn skipped(f: &Feature) -> Vec<(i64, i64)> {
 
 /// `try_pick` on a partial build already evaluated.
 #[allow(clippy::too_many_arguments)]
-fn go_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, r: Option<Eval>, seen: &mut Vec<(i64, i64, Vec<i64>)>, reach: bool, sink: &mut Sink) -> bool {
+fn go_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, r: Option<Eval>, seen: &mut Vec<GeoKey>, reach: bool, sink: &mut Sink) -> bool {
     if !ok_at(ctx, sh, &r, i) {
         return false;
     }
@@ -2399,10 +2439,7 @@ fn go_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, r: 
     if reach && !sh.reachable(ctx.rf.as_ref(), &r, i) {
         return false;
     }
-    // the same solid another way is tried once; the same volume and area elsewhere is another
-    // solid (a plate on the other side of its sketch)
-    let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-    let key = (k6(r.volume), k6(r.area), bx);
+    let key = geometry_key(&r);
     if seen.contains(&key) {
         return false;
     }
@@ -2438,7 +2475,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     };
     match f.kind.as_str() {
         "boss" | "cut" => {
-            let mut seen: Vec<(i64, i64, Vec<i64>)> = Vec::new();
+            let mut seen: Vec<GeoKey> = Vec::new();
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
             let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&x.kind.as_str()))
                 && !ctx.feats[..at].iter().any(|x| x.kind == "import");
@@ -2480,8 +2517,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             if !sh.reachable(rf.as_ref(), &r, i) {
                                 continue;
                             }
-                            let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|v| k6(Some(*v)))).collect();
-                            let key = (k6(r.volume), k6(r.area), bx);
+                            let key = geometry_key(&r);
                             if seen.contains(&key) {
                                 continue;
                             }
@@ -2499,9 +2535,15 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
                 return false;
             }
+            let mut end_spans = crate::features::endrefs::target_spans(&f, ctx.feats, &ctx.planes);
+            if f.end_type == Some(2) && !first {
+                let prefix = ctx.design(choices, picks, None);
+                let faces = ctx.body_faces(&prefix);
+                end_spans = crate::features::endrefs::next_spans(&f, ctx.feats, &ctx.planes, &faces);
+            }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut tos: Vec<Option<Value>> = vec![None];
-            if (f.through_all || f.end_type == Some(5)) && !first {
+            if (f.through_all || matches!(f.end_type, Some(4 | 5))) && !first {
                 let d0 = ctx.design(choices, picks, None);
                 let faces = ctx.body_faces(&d0);
                 tos.extend(faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| Some(x["point"].clone())));
@@ -2684,7 +2726,14 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             if f.mid_plane && opt != "symmetric" {
                                 continue;
                             }
-                            let sps = std::iter::once(None).chain(spans.get(opt).filter(|s| **s > 1e-6).map(|s| Some(*s)));
+                            // (first the depths its end reference gives, see `endrefs`)
+                            let sps: Vec<Option<f64>> = end_spans
+                                .iter()
+                                .filter(|(dr, _)| *dr == opt)
+                                .map(|(_, v)| Some(*v))
+                                .chain(std::iter::once(None))
+                                .chain(spans.get(opt).filter(|s| **s > 1e-6).map(|s| Some(*s)))
+                                .collect();
                             for sp in sps {
                                 for st in std::iter::once(None).chain(starts.iter().map(|s| Some(*s))) {
                                     for dr in &drops {
@@ -2717,6 +2766,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 let flipped: Vec<Attempt> = attempts.iter().filter(|a| a.3.is_none() && a.8.is_none()).cloned().collect();
                 attempts.extend(flipped);
             }
+            let mut mirrored: Vec<(Choices, Picks, Option<f64>, GeoKey)> = Vec::new();
             for (nth, (side, open, long, to, op, opt, sp, st, dr)) in attempts.into_iter().enumerate() {
                 let mut c2 = choices.clone();
                 c2.insert(f.name.clone(), json!([opt, op]));
@@ -2773,10 +2823,15 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 if !sh.reachable(rf.as_ref(), &r, i) {
                     continue;
                 }
-                let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-                let key = (k6(r.volume), k6(r.area), bx);
+                let key = geometry_key(&r);
                 if seen.contains(&key) {
                     continue; // the same solid another way: one is enough
+                }
+                // (one as a solid tried already but for where its mass sits, a mirror image of
+                // it, after all the others)
+                if seen.iter().any(|k: &GeoKey| k.same_but_mass(&key)) {
+                    mirrored.push((c2, p_to, r.volume, key));
+                    continue;
                 }
                 seen.push(key);
                 if step(ctx, sh, i + 1, &c2, &p_to, r.volume, sink) {
@@ -2810,13 +2865,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 if !sh.reachable(rf.as_ref(), &r, i) {
                     continue;
                 }
-                let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-                let key = (k6(r.volume), k6(r.area), bx);
+                let key = geometry_key(&r);
                 if seen.contains(&key) {
                     continue;
                 }
                 seen.push(key);
                 if step(ctx, sh, i + 1, &c2, &p_to, r.volume, sink) {
+                    return true;
+                }
+            }
+            for (c2, p_to, v, key) in mirrored {
+                if ctx.late() {
+                    return false;
+                }
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                if step(ctx, sh, i + 1, &c2, &p_to, v, sink) {
                     return true;
                 }
             }
@@ -2868,7 +2934,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let flat: Vec<Value> = faces.into_iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
             let (lo, hi) = r0.as_ref().map_or((None, None), |r| (r.lo, r.hi));
             let v0 = r0.as_ref().and_then(|r| r.volume);
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<GeoKey> = Vec::new();
             for opt in face_moves(&f, &flat, lo, hi).into_iter().take(8) {
                 let p2 = picks.with(&format!("{}:{}", f.kind, f.name), opt);
                 let (_d, r) = ctx.prefix(choices, &p2, &f.name);
@@ -2884,7 +2950,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         continue; // it changed nothing: not those faces
                     }
                 }
-                let key = (k6(r.volume), k6(r.area));
+                let key = geometry_key(&r);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -3002,7 +3068,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 // its centre of mass, and the one whose flat faces lie in planes the part has
                 // faces in is tried first, the others after it, fewest planes missed first
                 let mut later: Vec<(usize, Picks, Option<Eval>)> = Vec::new();
-                let mut seen_at: Vec<([i64; 3], Vec<(i64, i64, Vec<i64>)>)> = Vec::new();
+                let mut seen_at: Vec<([i64; 3], Vec<GeoKey>)> = Vec::new();
                 let mut go = |ctx: &mut Ctx, p2: Picks, r: Option<Eval>, sink: &mut Sink| {
                     let com = r.as_ref().and_then(|e| e.com).map_or([0; 3], |c| c.map(|x| (x * 100.0).round() as i64));
                     let k = seen_at.iter().position(|(c, _)| (0..3).all(|j| (c[j] - com[j]).abs() <= 1)).unwrap_or_else(|| {
@@ -3397,7 +3463,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<GeoKey> = Vec::new();
             let mut boxes: Vec<Vec<i64>> = Vec::new();
             for o in origins {
                 let p2 = picks.with(&format!("scale:{}", f.name), o);
@@ -3410,7 +3476,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     continue;
                 }
                 let bx: Vec<i64> = r.lo.iter().flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-                let key = (k6(r.volume), k6(r.area));
+                let key = geometry_key(&r);
                 if seen.iter().zip(&boxes).any(|(s, b)| *s == key && *b == bx) {
                     continue;
                 }
@@ -3798,7 +3864,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         }
         "hole" => {
             // blind or through all, drilled one way or the other, at which of its sketch's points
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<GeoKey> = Vec::new();
             if !f.points3d.is_empty() {
                 // 3D-placed: each point's axis is the solid's own (no point sets to choose)
                 for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -3816,7 +3882,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             continue;
                         }
                     }
-                    let key = (k6(r.volume), k6(r.area));
+                    let key = geometry_key(&r);
                     if seen.contains(&key) {
                         continue;
                     }
@@ -3888,7 +3954,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     Some(d) => picks.with(&format!("shift:{prof}"), json!(d)),
                     None => picks.clone(),
                 };
-                let mut seen: Vec<(i64, i64)> = Vec::new();
+                let mut seen: Vec<GeoKey> = Vec::new();
                 for (a, c, s, ax) in combos.iter().cloned() {
                     {
                         if ax.is_none() && a && !f.hole.contains_key("depth") && !seen.is_empty() {
@@ -3908,7 +3974,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                 continue;
                             }
                         }
-                        let key = (k6(r.volume), k6(r.area));
+                        let key = geometry_key(&r);
                         if seen.contains(&key) {
                             continue;
                         }

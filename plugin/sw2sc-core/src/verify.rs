@@ -347,6 +347,22 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn equal_totals_at_different_centres_are_rejected() {
+        let a = Eval { volume: Some(24000.0), area: Some(7000.0), lo: Some([0.0; 3]),
+            hi: Some([60.0, 40.0, 10.0]), com: Some([30.0, 20.0, 5.0]),
+            bodies: vec!["body".into()], ..Default::default() };
+        let b = Eval { com: Some([30.0, 20.0, 5.7]), ..a.clone() };
+        assert!(same(Some(&a), Some(&a)));
+        assert!(!same(Some(&a), Some(&b)));
+        // (the centre of mass is all the bodies', each weighed by its volume: comparable with
+        // more than one too)
+        let multi_a = Eval { bodies: vec!["a".into(), "b".into()], ..a };
+        let multi_b = Eval { bodies: multi_a.bodies.clone(), ..b };
+        assert!(same(Some(&multi_a), Some(&multi_a)));
+        assert!(!same(Some(&multi_a), Some(&multi_b)));
+    }
+
+    #[test]
     fn shape_differences_require_both_directions_within_tolerance() {
         assert!(!shape_differences_within(None, None, 1.0));
         assert!(!shape_differences_within(Some(0.0), None, 1000.0));

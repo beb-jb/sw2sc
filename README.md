@@ -29,7 +29,9 @@ python tools/rebuild_triage.py <folder> --names A,B --jobs 8  # where parts' reb
 Keep referenced part files next to the assembly (any subfolder works). Without them the
 structure still converts, but those parts' properties and feature trees are missing.
 
-## What is migrated (v0.19.1)
+## What is migrated
+
+The latest released version is 0.19.1. See the [changelog](CHANGELOG.md) for changes since that release.
 
 The Python converter handles parts and assemblies. The Rust plugin opens `.sldprt` and
 `.sldasm` files directly in SolidCraft (below). Assembly conversion is also available
@@ -42,7 +44,7 @@ through the Python command line.
 | Hidden or suppressed instances | Occurrence paths in `visibility.hidden_occurrences`. Suppressed instances are also reported. |
 | Custom properties | The Python converter maps recognized fields to `metadata` and other values to `properties` where available. |
 | Sketches and dimensions | Supported points, lines, arcs, circles, construction geometry, dimensions and relations become editable sketch data and model parameters when the tree rebuilds. |
-| Part features | Supported cases include bosses and cuts, revolves, fillets, chamfers, holes, mirrors, patterns, sweeps, shells, threads and domes. Converted depths and sketch dimensions can be model parameters. |
+| Part features | Supported cases include bosses and cuts, including planar up-to-next and thin cuts, revolves, fillets, chamfers, holes, mirrors, patterns, sweeps, shells, threads and domes. Converted depths and sketch dimensions can be model parameters. |
 | Saved part solid | The converter checks the rebuilt tree against the solid saved in the file. Checks include volume, area and bounding box at a 0.1% tolerance, plus geometric comparison. If rebuilding cannot be verified, it keeps the imported solid when available. |
 | Feature history and document information | `io.sw2sc.solidworks` metadata records source information and feature status. The Python reader also records available material, configuration names and feature details. Import reports identify features that remain TBD. |
 

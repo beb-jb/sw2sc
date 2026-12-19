@@ -187,6 +187,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
+- Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
+- Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).
 - A sketch on a face whose axes as read put all its points beside the part, and turned half
   round at most a quarter of them, goes on the face turned first (slots in a side wall landed
   above the part). The search's fillets stop when the time is up, so the second pass on a solid
@@ -251,7 +254,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - **Sheet metal with sketched bends on an extended plate (Rust converter):** an extrude on the
   plate's edge, one sheet thick, standing out from it, where sketched bends follow, is now built
   as a tab on a sketch of its outline in the sheet's plane (SolidCraft keeps an extrude out of
-  the sheet, so a bend on it was refused; F-053). A sketch point written with no position, which
+  the sheet, so a bend on it was refused; F-055). A sketch point written with no position, which
   a symmetric relation places, is now put as its partner's mirror about the relation's line. A
   tab drawn on the face its record names is also tried turned half round there. The seven
   parts drawn this way now fold all their bends and stop later, at a cut across a bend that
@@ -311,7 +314,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   and the body was read as surfaces. While points are moved onto an intersection, a foot less
   than a grid cell off its point is now also looked for from up to three other starts within
   reach, and the nearest is taken.
-- **Stored solids with a horn torus (B-040, Rust converter):** a torus whose tube touches its axis
+- **Stored solids with a horn torus (B-045, Rust converter):** a torus whose tube touches its axis
   is no STEP toroidal surface and was sampled over the whole tube, closed both ways, which
   SolidCraft fails to seam. It is now its profile circle spun about the axis, exact. (A spindle
   torus, its tube crossing the axis, stays sampled: written exactly, an open body that has one is
@@ -324,7 +327,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   converter, test tool):** `convert_asm` looked its parts up by name alone and took the first copy
   below the assembly's folder, which can be an older copy in a subfolder. It now looks first at
   the path SolidWorks saved for the part, as the plugin does; both share `lookup_paths`.
-- **Stored solids that arrived as open shells (B-040, Rust converter):** the STEP written from a
+- **Stored solids that arrived as open shells (B-045, Rust converter):** the STEP written from a
   part's Parasolid solid had faces SolidCraft could not close. A swept surface with a line, circle
   or ellipse section is now a STEP extrusion, and one with a B-spline section a B-spline surface,
   exact and of degree 1 along the sweep, over the face's extent; both were sampled before. A spun
@@ -342,7 +345,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   machine, open bodies went from 101 to 26: 72 parts with an open body are closed, as are 5
   SolidCraft failed to read, and none that was closed is open. One part's volume was one torus too
   large before.
-- **More stored solids closed (B-040, second part, Rust converter):** a periodic B-spline surface
+- **More stored solids closed (B-045, second part, Rust converter):** a periodic B-spline surface
   is written clamped (its knots ran past its domain) and is evaluated round its period. An edge
   Parasolid stores twice, once on each face (two laminar edges), is written once. A ring edge (a
   loop with no vertex) gets its vertex at the angle the face's other loops have theirs, round the
@@ -353,7 +356,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   With SolidCraft 0.60.1, open bodies in the 1221 bought parts' solids went from 24 (in 18 parts)
   to 13 (in 7); no volume changed and none closed before is open. Of 424 parts, 373 rebuilt (371
   before, two that timed out then).
-- **Stored solids: blends on swept surfaces, offsets, nearly closed curves (B-040, third part,
+- **Stored solids: blends on swept surfaces, offsets, nearly closed curves (B-045, third part,
   Rust converter):** the foot of a point on a swept surface (unbounded along the sweep) is found
   along its section, so a rolling-ball blend on one is built exactly again instead of fitted
   (the fit was 0.35 mm off). A tolerant edge no longer takes its SP-curve on a blend, which can't
@@ -561,7 +564,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   converter only).
 - **An edge flange on edges that end at rounds** (a plate's corners rounded before it): SolidCraft
   runs a flange on past the round to the sharp corner the edge would make with the next straight
-  one, so no position gave the part's size (B-037). SolidWorks' ends where the round starts. At
+  one, so no position gave the part's size (B-042). SolidWorks' ends where the round starts. At
   each end of its edges that meets a round on the same sheet face (where the flange's profile is
   as wide as the edge, or that isn't known) the flange now stops short by next to nothing
   (`start_setback` / `end_setback` 1e-6 mm: with any setback SolidCraft measures from the edge's
@@ -820,7 +823,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   raw handles. Operands stop after the first contiguous handle sequence. Classless parameters are
   accepted only from decoded operands and exact measures, including point, point-to-line and
   parallel-line dimensions. Arc-centre distances and unique saved line lengths are supported;
-  ambiguous alternatives remain rejected (B-028, B-030, B-031).
+  ambiguous alternatives remain rejected (B-028, B-037, B-031).
 - Saved sketch relations retain their primary `ID+1` reading whenever it validates. Direct and
   positional fallbacks are written only when exactly one reading satisfies the relation's geometric
   checks. Accepted relations rose from 519 to 824 in the matched 40-model census, with no model-level

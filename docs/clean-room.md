@@ -227,7 +227,7 @@ Record each new finding here.
   private dimensions or model data.
 
 
-- **Saved point order and external point records (B-030):** the general entity reader finds some
+- **Saved point order and external point records (B-037):** the general entity reader finds some
   points whose inline external classes put their coordinates beyond the legacy point scanner's
   fixed window. Merge those already-decoded points instead of inventing replacements, and retain
   the original record order when contour filtering removes unrelated points. Positional dimension
@@ -250,7 +250,7 @@ Record each new finding here.
   geometric checks. Multiple valid but different readings are ambiguous and are not written.
 
 
-- **Relation-defined reference lines and circles (B-033):** an unresolved `sgLLDist` line handle can
+- **Relation-defined reference lines and circles (B-039):** an unresolved `sgLLDist` line handle can
   be reconstructed only from saved incidence and orientation relations. At least two distinct
   collinear incidence points, or one incidence point plus a horizontal/vertical relation, are
   required; every `sgLLDist` using that reference must match exactly. When both handles are
@@ -278,7 +278,7 @@ Record each new finding here.
   converts, and three searches build a full feature tree where none did before; the matched
   dimension census and the native regression subset are unchanged.
 
-- **Placed-tree renumbering (B-031):** when a rebuilt tree is numbered after the part's own ids
+- **Placed-tree renumbering (B-038):** when a rebuilt tree is numbered after the part's own ids
   and placed in its component, every feature-to-feature reference follows the renumbering — the
   feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
   features. The repeated-features list was the one reference not remapped; it is a fixed layout
@@ -367,3 +367,43 @@ parameter payloads at offsets 14917 and 16577. At +32 they contain 0.010 m and
 0.004 m. At +95 their signed copies are +0.010 m and -0.004 m. Writing the two
 distances puts the block between Y = -4 and +10 mm. The rebuilt solid passes
 two-way comparison against the saved solid. The offsets describe this sample only.
+
+### Extrude end references to points and planes
+
+The public issue #5 samples contain `moEndSpec_c` types 3, 4 and 5.
+For a point end, `moPointRef_w` is followed by `moCompSketchEntHandle_c` and
+`sgPointHandle`. In the checked layout the sketch feature id is a u32 at +81
+from the component handle's data start. The point handle repeats the local u32
+id at +10 and +14. The reader requires the repeated ids to agree and resolves
+the point through the named sketch's frame.
+
+For a plane end, `moPlaneRef_w` names a `moCompRefPlane_c` reference.
+The referenced plane's frame supplies a candidate axial distance when its
+normal is parallel to the sketch normal. The checked plane record contains a
+translation whose interpretation in the plane frame gives the expected
+position. The reader also tries the stored translation in model coordinates.
+For type 5 it considers both signs of the saved offset. Each candidate must
+pass the usual geometric comparison with the saved solid. The public issue
+samples verify the point, plane and offset cases in both implementations.
+The current span representation cannot describe an angled end plane.
+
+### Up-to-next and thin cuts
+
+The public issue #7 sample carries end-spec type 2 and no blind depth. A
+through-all cut can remove material beyond the next wall. For a planar next
+face parallel to the sketch, the reader projects the face point onto the
+sketch normal. The search tries the resulting lengths in both directions and
+requires the usual geometric comparison. Curved and angled end faces remain
+unresolved by this length representation.
+
+The public issue #8 sample has a plain extrusion class in the feature reader,
+but the feature window contains a `moThinOffsetSurfIdRep_c` record. KeyWords
+provides D1 for depth and D5 for wall thickness. The reader uses the record
+and D5 to recognize a thin cut even when the feature name is localized. The
+search checks centred and one-sided thickness placements. A missing thickness
+leaves the feature pending.
+
+Volume, area and bounds can be identical for cuts on opposite sides of a
+part. Single-body centre of mass provides an additional rejection check and
+forms part of the search key. Final acceptance still requires two-way
+geometric differences or exact face evidence.

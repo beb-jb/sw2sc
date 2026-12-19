@@ -1472,7 +1472,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 None => f.through_all = true,
                 Some(d) => f.depth_mm = Some(d * 1000.0),
             }
-            if f.end_type == Some(9) {
+            if f.end_type == Some(2) {
+                // Up to next is bounded by the first intersected face.
+                f.through_all = false;
+                f.depth_mm = None;
+            } else if f.end_type == Some(9) {
                 f.through_all = true;
                 f.mid_plane = true;
                 f.depth_mm = None;
@@ -1490,12 +1494,21 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             // a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             let re = Regex::new(&format!(r#"(?s)<Extrusion ([^>]*Name="{}"[^>/]*)>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
+            // (not in sheet metal: a cut there carries that record too, linked to the sheet's
+            // thickness, and is a plain cut through it)
+            let sheet = out.iter().any(|g| matches!(g.kind.as_str(), "sheetrule" | "sheetbase" | "sheetconvert"));
+            let thin_record = !sheet
+                && recs[k.unwrap() + 1..].iter().take_while(|x| x.offset < end).any(|x| x.cls == "moThinOffsetSurfIdRep_c");
             if let Some(c) = re.captures(&kw) {
                 if let Some(d5) = kw_dims(&c[2]).into_iter().find(|d| d.0 == "D5") {
-                    if nm.contains("Thin") || c[1].contains("Thin") {
+                    if nm.contains("Thin") || c[1].contains("Thin") || thin_record {
                         f.thin_mm = kw_length(Some(&d5.1), b, r.offset, end, &mut unit);
                     }
                 }
+            }
+            if thin_record && f.thin_mm.is_none_or(|v| v == 0.0) {
+                f.kind = "tbd".into();
+                f.reason = "thin extrude's thickness not read".into();
             }
         } else if cls == REVOLVE || cls == REVCUT {
             f = Feature::new(if cls == REVOLVE { "revolve" } else { "revcut" }, nm, r.offset, cls);
@@ -1991,6 +2004,15 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         }
                     }
                 }
+            }
+        }
+        if (f.kind == "boss" || f.kind == "cut") && matches!(f.end_type, Some(3..=5)) {
+            if let Some(k) = k {
+                (f.end_plane, f.end_point) = super::endrefs::read_end_reference(b, &recs, k, end, &by_id);
+            }
+            if matches!(f.end_type, Some(3 | 4)) {
+                f.through_all = false;
+                f.depth_mm = None;
             }
         }
         f.fid = fid(b, r);
@@ -2490,7 +2512,7 @@ const EDGE_TAB: &str = "a face of the sheet, at the edge an extrude stands on";
 
 /// An extrude on a sheet's edge face, one sheet thick and standing out from the plate (a flat
 /// extension of it), with sketched bends after it: SolidCraft keeps an extrude out of the sheet,
-/// so a bend on it is refused, while the same strip as a tab in the sheet's plane folds (F-053).
+/// so a bend on it is refused, while the same strip as a tab in the sheet's plane folds (F-055).
 /// Its outline there is drawn as a sketch of its own (on either face of the plate, its normal
 /// either way, standing away from the plate), the extrude is made a tab on it, and the
 /// extrude's own sketch is left out.

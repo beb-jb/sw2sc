@@ -14,6 +14,20 @@ benchmark tables belong in `docs/dev-build.md`, not in this allocation queue.
 Read `CONTRIBUTING.md` before starting: clean-room sources, privacy, Python/Rust parity, and the
 required checks.
 
+## Recently verified
+
+| Work | Result |
+|---|---|
+| [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the supplied T02, T03 and T04 cases. |
+| [Issue #7](https://github.com/bobthecooldad/sw2sc/issues/7) | The supplied up-to-next cut rebuilds with a parallel end face. |
+| [Issue #8](https://github.com/bobthecooldad/sw2sc/issues/8) | The supplied thin cut rebuilds from its saved thickness. |
+| F-039 | Older segment endpoints and construction centrelines are resolved in Python and Rust. Released in 0.19.0. |
+| F-014 | Body and face colours survive verified single-body feature rebuilds. Released in 0.19.1. |
+
+The public issue fixtures and the existing opposing-depth cases pass the native and plugin
+host geometry checks. These results cover the verified layouts. Angled or curved end faces
+and unequal two-sided thin walls remain open under F-035.
+
 ## Allocate work without duplicating it
 
 Add a row here before starting a task. Keep the scope narrow enough for someone else to work on a
@@ -21,8 +35,8 @@ different row without editing the same feature region.
 
 | Issues | Exact scope | Owner / branch | Status |
 |---|---|---|---|
-| F-006 | Equal and unequal opposing blind boss depths verified in the native and WASM Ampoule and T06 builds. Check depth echoes across other layouts and end conditions. | Unassigned | TBD |
-| B-028, F-038 | Resolve the shared `sgPntPntDist` loss first. Verify values and references across samples, then continue down the dimension classes | `kimi/public-dev` | In progress |
+| F-006 | Equal and unequal opposing blind boss depths are verified in the native and WASM Ampoule and T06 builds. Check depth echoes across other layouts and end conditions. | Unassigned | TBD |
+| B-028, F-038 | Check the remaining ambiguous or missing dimension references against saved measures and verify retention across the regression set. | `kimi/public-dev` | In progress |
 
 - **TBD** means available to claim. **In progress** requires an owner/branch and a current scope.
 - Do not start work in another row's active scope. Split broad issues by record layout or operation.
@@ -39,8 +53,9 @@ These tasks normally change `sw2sc/features.py`, the corresponding modules under
 |---|---|---|
 | F-032, F-044, F-045 | Remaining fillet/chamfer selections, merged faces and full-round fillets. The wider-spaced groups are already fixed. Distinguish unread selections from kernel-rejected fillet surfaces. | TBD |
 | F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): read points, curves and references from records. Points done for FTC 10; NIST FTC 10 now fully decoded. Curves and references done for NIST parts; remaining TBD cases. | In progress (kimi/public-dev) |
-| F-035 | Remaining extrude end conditions: through-all, up-to-next/face and offset references by version. Mid-plane type 6 is done. | TBD |
-| F-039, B-019, B-020 | Older record numbering for construction centrelines, arc centres and drifted class tags. Keep this separate from rebuild ordering. | TBD |
+| F-035 | Parallel plane, point, offset and planar up-to-next ends are verified for the public issue cases. Investigate angled or curved end faces and remaining reference layouts by version. | TBD |
+| B-019, B-020 | Investigate remaining class-tag drift and ambiguous arc centres in older records. Segment endpoint numbering and construction centrelines are verified under F-039. | TBD |
+| F-049 | Resolve remaining sketch relation operands only when the saved geometric checks give a unique reading. | TBD |
 | F-036, F-047 | External/derived sketch planes, sketch blocks, missing arc endpoints and centre selection. Re-rank blockers after each reader improvement. | TBD |
 | F-034 | Curve patterns with genuinely curved paths or no saved spacing. Straight, uniformly spaced one-line paths are done; do not map other cases to linear patterns by guessing. | TBD |
 | F-034 | Split tools stored as face/surface references. The single checked `moCompProfile_c` layout is documented; most unread splits do not use it. | TBD |
