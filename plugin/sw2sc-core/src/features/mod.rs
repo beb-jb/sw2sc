@@ -8,6 +8,7 @@
 //! tree. Only what has been checked is decoded. Lengths come out in millimetres, positions in the
 //! part's model space.
 
+pub mod endrefs;
 pub mod planes;
 pub mod read;
 pub mod sketch;
@@ -323,6 +324,9 @@ pub struct Feature {
     pub mid_plane: bool,
     /// moEndSpec_c type, when read.
     pub end_type: Option<i32>,
+    /// Named plane or sketch point used by an extrude end reference.
+    pub end_plane: Option<Frame>,
+    pub end_point: Option<(u32, u32)>,
     /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
     /// reaches its per-side depths each way about the plane (ampoule's Extrusion2, its pins
     /// y +/-10 mm from D1 +10 and D2 -10).

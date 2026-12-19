@@ -279,8 +279,22 @@ def same(a: dict | None, b: dict | None) -> bool:
         return False
     if a["lo"] and b["lo"]:
         size = max(max(h - lo for lo, h in zip(b["lo"], b["hi"])), 1.0)
-        return all(abs(x - y) <= REL * size for x, y in zip(a["lo"] + a["hi"], b["lo"] + b["hi"]))
+        if not all(abs(x - y) <= REL * size for x, y in zip(a["lo"] + a["hi"], b["lo"] + b["hi"])):
+            return False
+        # A single body's centroid distinguishes equal-volume cuts on opposite sides.
+        ac, bc = a.get("com"), b.get("com")
+        if len(a.get("bodies") or []) == len(b.get("bodies") or []) == 1 and ac and bc:
+            if not all(abs(x - y) <= REL * size for x, y in zip(ac, bc)):
+                return False
+        return True
     return True
+
+
+def geometry_key(r: dict) -> tuple:
+    """Position-sensitive search deduplication for evaluated solids."""
+    coords = (r.get("lo") or []) + (r.get("hi") or []) + (r.get("com") or [])
+    return (round(r.get("volume") or 0.0, 6), round(r.get("area") or 0.0, 6),
+            tuple(round(v, 6) for v in coords))
 
 
 def _raw_eval(cli: str, path: str, script: str | None = None) -> dict | None:
@@ -974,7 +988,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                                 continue
                             if not reachable(r, i):
                                 continue
-                            key = (round(r["volume"], 6), round(r["area"], 6), tuple(round(v, 6) for v in (r["lo"] or []) + (r["hi"] or [])))
+                            key = geometry_key(r)
                             if key in seen:
                                 continue
                             seen.append(key)
@@ -984,11 +998,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return
             # no depth in the file: through all, or up to a flat face of the body so far
             tos = [None]
-            if (f.through_all or f.end_type == 5) and not first:
+            if (f.through_all or f.end_type in (4, 5)) and not first:
                 from . import fillets as _fl
                 d0 = features.design(name, feats, choices, planes, constraints, picked)
                 d0.pop("pending", None)
                 tos += [tuple(x["point"]) for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")][:16]
+            from .endrefs import next_spans, target_spans
+            end_spans = target_spans(f, feats, planes or {})
+            if f.end_type == 2 and not first:
+                d0 = features.design(name, feats, choices, planes, constraints, picked)
+                d0.pop("pending", None)
+                end_spans = next_spans(f, feats, planes or {}, _body_faces(cli, d0, tmp))
             # a boss through all reaches as far as the body does (SolidCraft's through all, made
             # for cuts, runs past it): the distance from its sketch plane to the body's box
             spans = {}
@@ -1047,7 +1067,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             unchanged = None
             for opt, op, to, side, sp, st, dr, fl in ((o, p, t, sd, s_, s2, d2, fs) for fs in flips for sd in sides for t in tos for p in ops
                                                   for o in (("symmetric",) if f.mid_plane else ("positive", "negative", "symmetric"))
-                                                  for s_ in ([None] + ([spans[o]] if o in spans and spans[o] > 1e-6 else []))
+                                                  for s_ in ([v for dr, v in end_spans if dr == o] + [None] + ([spans[o]] if o in spans and spans[o] > 1e-6 else []))
                                                   for s2 in [None] + starts for d2 in drops):
                 if fl and (to is not None or dr is not None):
                     continue
@@ -1078,7 +1098,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     continue
                 if not reachable(r, i):
                     continue
-                key = (round(r["volume"], 6), round(r["area"], 6), tuple(round(x, 6) for x in (r["lo"] or []) + (r["hi"] or [])))
+                key = geometry_key(r)
                 if key in seen:
                     continue      # the same solid another way (a through-all cut): one is enough
                 seen.append(key)
@@ -1117,7 +1137,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(res, i) or not reachable(res, i):
                     continue
-                key = (round(res["volume"], 6), round(res["area"], 6))
+                key = geometry_key(res)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1136,7 +1156,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     continue
                 if r0 and r0.get("volume") and abs(res["volume"] - r0["volume"]) <= SAME * max(1.0, r0["volume"]):
                     continue   # it changed nothing: not those faces
-                key = (round(res["volume"], 6), round(res["area"], 6))
+                key = geometry_key(res)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1149,7 +1169,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(res, i) or not reachable(res, i):
                     continue
-                key = (round(res["volume"], 6), round(res["area"], 6))
+                key = geometry_key(res)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1169,7 +1189,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(res, i) or not reachable(res, i):
                     continue
-                key = (round(res["volume"], 6), round(res["area"], 6), tuple(round(x, 6) for x in (res["lo"] or [])))
+                key = geometry_key(res)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1183,7 +1203,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(res, i) or not reachable(res, i):
                     continue
-                key = (round(res["volume"], 6), round(res["area"], 6))
+                key = geometry_key(res)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1209,7 +1229,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(res, i) or not reachable(res, i):
                         continue
-                    key = (round(res["volume"], 6), round(res["area"], 6))
+                    key = geometry_key(res)
                     if key in seen:
                         continue
                     seen.append(key)
@@ -1258,7 +1278,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(r, i) or not reachable(r, i):
                         continue
-                    key = (round(r["volume"], 6), round(r["area"], 6))
+                    key = geometry_key(r)
                     if key in seen:
                         continue
                     seen.append(key)
@@ -1288,7 +1308,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(r, i) or not reachable(r, i):
                         continue
-                    key = (round(r["volume"], 6), round(r["area"], 6))
+                    key = geometry_key(r)
                     if key in seen:
                         continue
                     seen.append(key)
@@ -1310,7 +1330,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i) or not reachable(r, i):
                     continue
-                key = (round(r["volume"], 6), round(r["area"], 6))
+                key = geometry_key(r)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1334,7 +1354,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(r, i) or not reachable(r, i):
                         continue
-                    key = (round(r["volume"], 6), round(r["area"], 6))
+                    key = geometry_key(r)
                     if key in seen:
                         continue
                     seen.append(key)
@@ -1362,7 +1382,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i) or not reachable(r, i):
                     continue
-                key = (round(r["volume"], 6), round(r["area"], 6))
+                key = geometry_key(r)
                 if key in seen:
                     continue
                 seen.append(key)
@@ -1393,7 +1413,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i) or (vol is not None and r["volume"] >= vol - SAME * max(1.0, vol)):
                     continue
-                key = (round(r["volume"], 6), round(r["area"], 6))
+                key = geometry_key(r)
                 if key in seen:
                     continue
                 seen.append(key)

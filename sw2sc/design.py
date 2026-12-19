@@ -1259,7 +1259,7 @@ def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operat
     direction = "symmetric" if f.mid_plane else direction
     prof = {"type": "curves", "loops": loops} if loops else {"type": "all"}
     if to is not None:    # up to a face (SolidWorks' up to next / up to surface): a point on it
-        distance = repr(round(f.depth_mm, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
+        distance = repr(round(f.depth_mm or 0, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
         return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
                 "operation": operation, "profiles": prof,
                 "extent": {"convention": "total_distance", "direction": direction, "distance": distance, "to": list(to)},
@@ -1268,7 +1268,7 @@ def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operat
             "operation": operation, "profiles": prof,
             "extent": ({"convention": "total_distance", "direction": direction, "distance": "0", "through_all": True}
                        if f.through_all else
-                       {"convention": "total_distance", "direction": direction, "distance": repr(round(f.depth_mm, 9))}),
+                       {"convention": "total_distance", "direction": direction, "distance": repr(round(f.depth_mm or 0, 9))}),
             **({"body_names": [f.name]} if operation == "new_body" else {})}
     depth2 = _both_ways_depth2(f) if direction in ("positive", "negative") else None
     if depth2 is not None and not f.through_all:
@@ -1367,9 +1367,9 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     d, span = "symmetric", sides["symmetric"]
             if op is None:
                 op = "new_body" if first else ("cut" if f.kind == "cut" else "join")
-            if f.end_type == 5 and "to:" + f.name not in (fillets or {}):
+            if f.end_type in (2, 3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
                 d = pend_tail(out, nid)
-                skip(f.name, "its extrude ends at a face the rebuild must pick (end condition 5)")
+                skip(f.name, "its extrude needs a resolved end reference")
                 d["pending"] = f.name
                 return d
             # loops the search leaves out (a stray curve reaching past the part); the local is
@@ -1806,7 +1806,7 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int) -> dict:
                 pname2 = param_name(g["name"], "D2")
                 params.append({"name": pname2, "expr": ext["distance2"], "model": True, "unit": "mm"})
                 ext["distance2"] = pname2
-    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.depth_mm, 9)), "model": True, "unit": "mm"}
+    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.depth_mm or 0, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "sheetbase" and f.name in written]
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     rules = [f for f in feats if f.kind == "sheetrule" and f.rule]

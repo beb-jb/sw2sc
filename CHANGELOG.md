@@ -5,6 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Fixed
+- Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
+- Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
+- Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).
+
 ## [0.19.1] - 2026-12-18
 
 ### Fixed

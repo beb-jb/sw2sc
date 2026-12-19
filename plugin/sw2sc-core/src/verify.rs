@@ -103,7 +103,16 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     }
     if let (Some(alo), Some(ahi), Some(blo), Some(bhi)) = (a.lo, a.hi, b.lo, b.hi) {
         let size = (0..3).map(|k| bhi[k] - blo[k]).fold(f64::NEG_INFINITY, f64::max).max(1.0);
-        return (0..3).all(|k| (alo[k] - blo[k]).abs() <= REL * size && (ahi[k] - bhi[k]).abs() <= REL * size);
+        if !(0..3).all(|k| (alo[k] - blo[k]).abs() <= REL * size && (ahi[k] - bhi[k]).abs() <= REL * size) {
+            return false;
+        }
+        // A first-body centroid is comparable only for single-body designs.
+        if a.bodies.len() == 1 && b.bodies.len() == 1 {
+            if let (Some(ac), Some(bc)) = (a.com, b.com) {
+                return (0..3).all(|k| (ac[k] - bc[k]).abs() <= REL * size);
+            }
+        }
+        return true;
     }
     true
 }
@@ -293,6 +302,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
+
+    #[test]
+    fn equal_totals_at_different_centres_are_rejected() {
+        let a = Eval { volume: Some(24000.0), area: Some(7000.0), lo: Some([0.0; 3]),
+            hi: Some([60.0, 40.0, 10.0]), com: Some([30.0, 20.0, 5.0]),
+            bodies: vec!["body".into()], ..Default::default() };
+        let b = Eval { com: Some([30.0, 20.0, 5.7]), ..a.clone() };
+        assert!(same(Some(&a), Some(&a)));
+        assert!(!same(Some(&a), Some(&b)));
+        let multi_a = Eval { bodies: vec!["a".into(), "b".into()], ..a };
+        let multi_b = Eval { bodies: multi_a.bodies.clone(), ..b };
+        assert!(same(Some(&multi_a), Some(&multi_b)));
+    }
 
     #[test]
     fn shape_differences_require_both_directions_within_tolerance() {

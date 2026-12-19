@@ -1,0 +1,126 @@
+"""Read extrude end references and project them onto the sketch normal.
+
+A reference plane or sketch point is not necessarily a face of the body built so
+far. Parallel planes and points can be expressed as an axial distance. Every
+candidate still goes through the ordinary solid comparison.
+"""
+import math
+import struct
+
+
+def read_end_reference(b, records, k, end, by_id):
+    from .features import _data_start
+    from .planes import _plane_record
+
+    start = next((i for i in range(k + 1, len(records))
+                  if records[i].offset < end and records[i].cls == "moEndSpec_c"), None)
+    if start is None:
+        return None, None
+    inside = []
+    for r in records[start + 1:]:
+        if r.offset >= end or r.cls in ("moEndSpec_c", "moFromEndSpec_c"):
+            break
+        inside.append(r)
+    for i, r in enumerate(inside):
+        if r.cls == "moPlaneRef_w" and i + 1 < len(inside) and inside[i + 1].cls == "moCompRefPlane_c":
+            p = inside[i + 1]
+            got = _plane_record(b, p.offset, p.new_class)
+            if got and got[0] in by_id:
+                return by_id[got[0]], None
+        if r.cls == "moPointRef_w" and i + 2 < len(inside):
+            comp = inside[i + 1]
+            point = next((x for x in inside[i + 2:i + 5] if x.cls == "sgPointHandle"), None)
+            if comp.cls != "moCompSketchEntHandle_c" or point is None:
+                continue
+            p, q = _data_start(b, comp), _data_start(b, point)
+            # The component handle names the sketch; the point handle repeats
+            # its local point id. Reject other layouts instead of guessing.
+            if (p + 85 > len(b) or q + 18 > len(b) or b[p + 2:p + 4] != b"\x02\x00"
+                    or b[q:q + 6] != b"\x00\x00\xff\xff\xff\xff"):
+                continue
+            sketch_id = struct.unpack_from("<I", b, p + 81)[0]
+            point_id = struct.unpack_from("<I", b, q + 10)[0]
+            if point_id == struct.unpack_from("<I", b, q + 14)[0] and 0 < sketch_id < 65536 and point_id < 65536:
+                return None, (sketch_id, point_id)
+    return None, None
+
+
+def _frame(sketch, choices, name):
+    if not sketch or not sketch.planes:
+        return None
+    return sketch.planes[min(choices.get(name, 0), len(sketch.planes) - 1)][:2]
+
+
+def next_spans(f, feats, choices, faces):
+    """Lengths to parallel faces for an up-to-next extrusion.
+
+    The caller tests each candidate against the saved solid. A parallel face may
+    lie outside the swept profile, so distance alone cannot select the end.
+    """
+    if f.end_type != 2:
+        return []
+    profile = next((x for x in feats if x.name == f.profile), None)
+    frame = _frame(profile.sketch, choices, profile.name) if profile else None
+    if not frame:
+        return []
+    axes, origin = frame
+    normal = axes[2]
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    out = []
+    for face in faces:
+        n, p = face.get("plane_normal"), face.get("point")
+        if not n or not p or len(n) != 3 or len(p) != 3:
+            continue
+        norm = math.sqrt(dot(n, n))
+        if norm < 1e-12 or abs(abs(dot(n, normal)) / norm - 1.0) > 1e-8:
+            continue
+        signed = dot([p[k] - origin[k] * 1000 for k in range(3)], normal)
+        if not math.isfinite(signed) or abs(signed) < 1e-6:
+            continue
+        direction, span = ("positive" if signed > 0 else "negative"), abs(signed)
+        if not any(d == direction and abs(v - span) < 1e-6 for d, v in out):
+            out.append((direction, span))
+    return sorted(out, key=lambda item: item[1])
+
+
+def target_spans(f, feats, choices):
+    """Possible positive axial spans for a named point or parallel plane."""
+    if f.end_type not in (3, 4, 5) or not (f.end_plane or f.end_point):
+        return []
+    profile = next((x for x in feats if x.name == f.profile), None)
+    frame = _frame(profile.sketch, choices, profile.name) if profile else None
+    if not frame:
+        return []
+    axes, origin = frame
+    normal = axes[2]
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    targets = []
+    if f.end_point:
+        sid, pid = f.end_point
+        source = next((x for x in feats if x.fid == sid and x.sketch), None)
+        sf = _frame(source.sketch, choices, source.name) if source else None
+        if sf and pid in source.sketch.points:
+            (sx, sy, _), so = sf
+            x, y = source.sketch.points[pid]
+            targets.append(tuple(so[k] + x * sx[k] + y * sy[k] for k in range(3)))
+    if f.end_plane:
+        (px, py, pn), t = f.end_plane
+        if abs(abs(dot(pn, normal)) - 1.0) < 1e-8:
+            # Plane records can carry translation in the plane frame. Keep the
+            # stored translation as another candidate for layouts using model
+            # coordinates. The rebuild gate decides between the two.
+            targets.append(tuple(t))
+            targets.append(tuple(t[0] * px[k] + t[1] * py[k] + t[2] * pn[k] for k in range(3)))
+    out = []
+    for target in targets:
+        signed = dot(tuple(target[k] - origin[k] for k in range(3)), normal) * 1000.0
+        if not math.isfinite(signed) or abs(signed) < 1e-6:
+            continue
+        direction = "positive" if signed > 0 else "negative"
+        distance = abs(signed)
+        offsets = [0.0] if f.end_type != 5 else [-float(f.depth_mm or 0), float(f.depth_mm or 0)]
+        for offset in offsets:
+            span = distance + offset
+            if span > 1e-6 and not any(d == direction and abs(v - span) < 1e-6 for d, v in out):
+                out.append((direction, span))
+    return out

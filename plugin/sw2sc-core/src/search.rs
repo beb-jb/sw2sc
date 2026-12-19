@@ -96,6 +96,12 @@ fn k6(x: Option<f64>) -> i64 {
     (round(x.unwrap_or(0.0), 6) * 1e6).round() as i64
 }
 
+fn geometry_key(r: &Eval) -> (i64, i64, Vec<i64>) {
+    let coords = r.lo.iter().chain(r.hi.iter()).chain(r.com.iter())
+        .flat_map(|a| a.iter().map(|v| k6(Some(*v)))).collect();
+    (k6(r.volume), k6(r.area), coords)
+}
+
 impl Ctx<'_> {
     fn late(&mut self) -> bool {
         let late = self.ev.now() > self.deadline;
@@ -763,7 +769,7 @@ pub fn face_moves(f: &Feature, faces: &[Value], lo: Option<[f64; 3]>, hi: Option
     out.into_iter().map(|(pts, sgn, _)| json!([pts, sgn as i64])).collect()
 }
 
-fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, seen: &mut Vec<(i64, i64)>, reach: bool, sink: &mut Sink) -> bool {
+fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, seen: &mut Vec<(i64, i64, Vec<i64>)>, reach: bool, sink: &mut Sink) -> bool {
     let f = &sh.order[i];
     let (_d, r) = ctx.prefix(choices, &p2, &f.name.clone());
     if !ok_at(ctx, sh, &r, i) {
@@ -773,7 +779,7 @@ fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, 
     if reach && !sh.reachable(ctx.rf.as_ref(), &r, i) {
         return false;
     }
-    let key = (k6(r.volume), k6(r.area));
+    let key = geometry_key(&r);
     if seen.contains(&key) {
         return false;
     }
@@ -838,8 +844,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             if !sh.reachable(rf.as_ref(), &r, i) {
                                 continue;
                             }
-                            let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|v| k6(Some(*v)))).collect();
-                            let key = (k6(r.volume), k6(r.area), bx);
+                            let key = geometry_key(&r);
                             if seen.contains(&key) {
                                 continue;
                             }
@@ -857,9 +862,15 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
                 return false;
             }
+            let mut end_spans = crate::features::endrefs::target_spans(&f, ctx.feats, &ctx.planes);
+            if f.end_type == Some(2) && !first {
+                let prefix = ctx.design(choices, picks, None);
+                let faces = ctx.body_faces(&prefix);
+                end_spans = crate::features::endrefs::next_spans(&f, ctx.feats, &ctx.planes, &faces);
+            }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut tos: Vec<Option<Value>> = vec![None];
-            if (f.through_all || f.end_type == Some(5)) && !first {
+            if (f.through_all || matches!(f.end_type, Some(4 | 5))) && !first {
                 let d0 = ctx.design(choices, picks, None);
                 let faces = ctx.body_faces(&d0);
                 tos.extend(faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| Some(x["point"].clone())));
@@ -970,7 +981,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     for to in &tos {
                         for op in &ops {
                             for &opt in directions {
-                                let mut sps: Vec<Option<f64>> = vec![None];
+                                let mut sps: Vec<Option<f64>> = end_spans.iter().filter(|(dr, _)| *dr == opt).map(|(_, v)| Some(*v)).collect();
+                                sps.push(None);
                                 if let Some(&s) = spans.get(opt).filter(|s| **s > 1e-6) {
                                     sps.push(Some(s));
                                 }
@@ -1030,8 +1042,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                     if !sh.reachable(rf.as_ref(), &r, i) {
                                         continue;
                                     }
-                                    let bx: Vec<i64> = r.lo.iter().chain(r.hi.iter()).flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-                                    let key = (k6(r.volume), k6(r.area), bx);
+                                    let key = geometry_key(&r);
                                     if seen.contains(&key) {
                                         continue; // the same solid another way: one is enough
                                     }
@@ -1090,7 +1101,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let flat: Vec<Value> = faces.into_iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
             let (lo, hi) = r0.as_ref().map_or((None, None), |r| (r.lo, r.hi));
             let v0 = r0.as_ref().and_then(|r| r.volume);
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<(i64, i64, Vec<i64>)> = Vec::new();
             for opt in face_moves(&f, &flat, lo, hi).into_iter().take(8) {
                 let p2 = picks.with(&format!("{}:{}", f.kind, f.name), opt);
                 let (_d, r) = ctx.prefix(choices, &p2, &f.name);
@@ -1106,7 +1117,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         continue; // it changed nothing: not those faces
                     }
                 }
-                let key = (k6(r.volume), k6(r.area));
+                let key = geometry_key(&r);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -1141,7 +1152,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<(i64, i64, Vec<i64>)> = Vec::new();
             let mut boxes: Vec<Vec<i64>> = Vec::new();
             for o in origins {
                 let p2 = picks.with(&format!("scale:{}", f.name), o);
@@ -1154,7 +1165,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     continue;
                 }
                 let bx: Vec<i64> = r.lo.iter().flat_map(|a| a.iter().map(|x| k6(Some(*x)))).collect();
-                let key = (k6(r.volume), k6(r.area));
+                let key = geometry_key(&r);
                 if seen.iter().zip(&boxes).any(|(s, b)| *s == key && *b == bx) {
                     continue;
                 }
@@ -1272,7 +1283,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     if !sh.reachable(ctx.rf.as_ref(), &r, i) {
                         continue;
                     }
-                    let key = (k6(r.volume), k6(r.area));
+                    let key = geometry_key(&r);
                     if seen.contains(&key) {
                         continue;
                     }
@@ -1397,7 +1408,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         }
         "hole" => {
             // blind or through all, drilled one way or the other, at which of its sketch's points
-            let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut seen: Vec<(i64, i64, Vec<i64>)> = Vec::new();
             if !f.points3d.is_empty() {
                 // 3D-placed: each point's axis is the solid's own (no point sets to choose)
                 for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1415,7 +1426,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             continue;
                         }
                     }
-                    let key = (k6(r.volume), k6(r.area));
+                    let key = geometry_key(&r);
                     if seen.contains(&key) {
                         continue;
                     }
@@ -1467,7 +1478,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             continue;
                         }
                     }
-                    let key = (k6(r.volume), k6(r.area));
+                    let key = geometry_key(&r);
                     if seen.contains(&key) {
                         continue;
                     }
