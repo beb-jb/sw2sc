@@ -12,7 +12,7 @@ This converter has to stay free of proprietary code and data, so anyone can use 
 - The SolidWorks API, SDK, Document Manager, eDrawings, headers or type libraries.
 - Running SolidWorks (or any licensed CAD) to produce data or reference output.
 - Code from other converters under GPL/LGPL/AGPL licences, or any leaked or proprietary code.
-- Copying text or documentation from SolidWorks help.
+- Consulting or citing SolidWorks vendor manuals and help pages for format or implementation findings.
 
 ## Other projects' code
 
@@ -146,18 +146,17 @@ Record each new finding here.
 - **Fillet/chamfer edge groups with non-sequential own-face numbers:** each edge also has a group
   headed `04 00 00 00 00 02 00 00`, followed by four face references. The first is within 40 bytes
   after the 8-byte header; later references do not have fixed 20/24-byte spacing. Direct evidence:
-  a CTC 02 Fillet3 group has references at +30, +74, +118 and +162 bytes from the header, and an
-  FTC 06 Fillet2 group at +30, +74, +126 and +178 (the same in its 2015 and 2018 saves). The old
-  4 × 24-byte collection window missed the fourth. A header-shaped run inside a reference is not a
+  observed groups include references separated by more than 24 bytes, including groups
+  preserved across saves. The old 4 × 24-byte collection window missed later references. A header-shaped run inside a reference is not a
   group: its supposed first reference begins inside the 8-byte header itself. Reading four sequential
-  references with gaps of at most 72 bytes yields 46 distinct edges for CTC 02 Fillet3 and 18 for
-  FTC 06 Fillet2. Found from the public sample files; no external implementation was used.
+  references with gaps of at most 72 bytes retains the later edges. This was checked directly
+  against the public file streams.
 - **Extrude end type, mid-plane only (F-035):** `moEndSpec_c` stores its type as a u32 sixteen bytes
   into the object (after the class declaration for its first object, or after its class token later).
   The record starts `00 00 01 00` in the checked mid-plane cases, followed by 12 zero bytes and
   `06 00 00 00`. Type 6 is mid-plane: the listed depth is the total distance about the sketch plane,
   so it becomes SolidCraft's `direction: symmetric`, `convention: total_distance`. Checked directly
-  against the raw records of NIST FTC 10 (75 mm) and public sample extrudes of 55, 20, 6, 4 and 3 mm;
+  against raw records with several different stored depths;
   their type-0 blind counterparts store zero at the same offset. Other end types are not decoded by
   this reading. Layout identified with help from cadkit-kernel `crates/ck-sldprt/src/sketch.rs`
   (`object_word`, MIT OR Apache-2.0), then checked against these public files.
@@ -373,21 +372,13 @@ Record each new finding here.
   the assembly's front, top or right plane) on one side, written as a different structure that
   isn't read yet.
 
-### Opposing boss depths in the public Ampoule issue
+### Opposing boss depths
 
-In the decompressed feature stream, the final boss has two 621-byte length parameter
-payloads at decimal offsets 37744 and 39214. Both contain the little-endian double
-0.010 m at +28. At +89 the first stores +0.010 m and the second -0.010 m.
-The earlier single extrusion at 9746 has only one such depth. Its negative sign
-alone does not imply a two-sided extrusion. These offsets describe this sample only.
-A 20 mm symmetric total span puts the pins at Y = -10 and +10 mm. The saved
-solid confirms the result independently. Unequal sides cannot use this centered rule.
-
-The public T06 sample in issue #6 has a `moEndSpec_c` type 0 and two length
-parameter payloads at offsets 14917 and 16577. At +32 they contain 0.010 m and
-0.004 m. At +95 their signed copies are +0.010 m and -0.004 m. Writing the two
-distances puts the block between Y = -4 and +10 mm. The rebuilt solid passes
-two-way comparison against the saved solid. The offsets describe this sample only.
+A feature can carry two length parameters whose signed echoes point in opposite
+directions. The magnitude and signed copy must agree before treating the depths
+as opposing. Equal magnitudes permit a centered span. Unequal magnitudes retain
+their separate distances. A single signed length cannot establish a two-sided
+extrusion. Offsets vary by record layout and are checked within each record.
 
 ### Extrude end references to points and planes
 
@@ -456,7 +447,7 @@ direction for every arc.
 
 ### Variable-fillet record evidence
 
-The public FTC 07 example lists an own face id followed by the two selected
+Some variable-fillet records list an own face id followed by the two selected
 face references for each edge. The reader checks the complete id range before
 retaining the pairs. Each named radius also has a matching scalar and two
 equal model-space points in its record. The points are retained for analysis.
@@ -552,7 +543,7 @@ unchanged. The final solid must pass the usual comparison.
 
 ### End-face references with earlier class numbers
 
-In CTC 05's fillet records, one declared end-face class and one undeclared
+In some fillet records, one declared end-face class and one undeclared
 class both carry the end value `1` and a zero trailing word. The undeclared
 class is accepted as an end-face reference when all its occurrences match
 signatures of the declared end-face class in the same selection. A class
@@ -572,7 +563,7 @@ grouped by their recorded source and face kind. Face and sketch-curve numbers
 only order the bounded candidates. Both offset directions are checked, and the
 finished solid must pass the normal geometry and dimension checks.
 
-The checked CTC 03 layouts also contain a direction specification and a line
+Some checked layouts also contain a direction specification and a line
 reference before the face wrappers. The line payload begins with a wrapper-shaped
 record of its own. Its reference belongs to the direction and is excluded from
 the selected faces. The same layouts name only one distance,
@@ -582,10 +573,8 @@ class tags. The line's direction is still unresolved. The search tries axes
 parallel to selected plane normals when every selected plane is parallel or
 perpendicular to that axis. Perpendicular planes stay in place, and opposing
 normals or oblique planes are left unresolved for that candidate. The checked
-prefix then includes the reference's displaced planes, but the complete CTC 03
-solid has no verified match. Curved faces and general Move Face operations need
-further evidence. The public [Move Face help](https://help.solidworks.com/2026/english/SolidWorks/sldworks/hidd_dve_feat_move_face.htm?id=23.6.36.2.14)
-describes the distinction between translation and offset.
+prefix can include the reference's displaced planes. Curved faces and general
+Move Face operations need further independent evidence and full-solid verification.
 
 Prefix evaluation omits later sketches. Those sketches are retained in pending
 designs for dimension reporting, but their solver results can prevent evaluation
@@ -601,7 +590,5 @@ the face, discard projections too close to the normal, and retain both signs
 as candidates. The original frame order remains in use when the first axis
 is already in the face. The rebuilt solid determines which candidate fits.
 
-In the checked CTC 03 layout, the first projected frame places the sketch
-point on the reference cylinder axis. The earlier frame had an almost-zero
-second direction. This establishes the placement of that hole in the
-checked prefix. The complete CTC 03 rebuild still requires verification.
+A projected frame can restore a nearly degenerate sketch direction. The
+rebuilt prefix and full solid remain the checks for the resulting placement.

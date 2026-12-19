@@ -7,13 +7,18 @@ has the detail of each item. Five rules keep the project usable by everyone.
 
 The converter reads SolidWorks files from public specifications and from studying sample files,
 and nothing else. Never use the SolidWorks API, SDK, Document Manager or eDrawings, never run
-SolidWorks to produce reference data, and never copy code from GPL/LGPL/AGPL converters or from
+SolidWorks to produce reference data, consult vendor manuals or help pages for format
+findings, or copy code from GPL/LGPL/AGPL converters or from
 any leaked or proprietary source. Every finding about the file format goes in
 [docs/clean-room.md](docs/clean-room.md) with the evidence for it. If you have worked on the
 SolidWorks code base or signed an agreement that covers its formats, please don't contribute
 format findings.
 
 ## 2. Your files stay yours
+
+Use synthetic records and geometry in automated tests. Keep file-specific behavior,
+filename-based test selection and file-specific debug expectations out of the converter
+and its tools. Use explicit paths for local validation.
 
 Test on your own SolidWorks files as much as you like, but never put them, their names, their
 geometry or your folders in a commit, an issue or a log:
