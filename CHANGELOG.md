@@ -5,6 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Fixed
+- Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
+- Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
+- Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).
+
 ## [0.19.1] - 2026-12-18
 
 ### Fixed
@@ -103,7 +108,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   raw handles. Operands stop after the first contiguous handle sequence. Classless parameters are
   accepted only from decoded operands and exact measures, including point, point-to-line and
   parallel-line dimensions. Arc-centre distances and unique saved line lengths are supported;
-  ambiguous alternatives remain rejected (B-028, B-030, B-031).
+  ambiguous alternatives remain rejected (B-028, B-037, B-031).
 - Saved sketch relations retain their primary `ID+1` reading whenever it validates. Direct and
   positional fallbacks are written only when exactly one reading satisfies the relation's geometric
   checks. Accepted relations rose from 519 to 824 in the matched 40-model census, with no model-level

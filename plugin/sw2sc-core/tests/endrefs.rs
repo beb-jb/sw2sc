@@ -1,0 +1,135 @@
+//! Reference projections are independent of feature names and document axes.
+use std::collections::HashMap;
+use sw2sc_core::archive::Record;
+use sw2sc_core::features::{endrefs, Feature, Sketch};
+
+const XY: [[f64; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+const XZ: [[f64; 3]; 3] = [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]];
+
+fn sketch(name: &str, fid: u32, axes: [[f64; 3]; 3], origin: [f64; 3]) -> Feature {
+    let mut sk = Sketch::new(name, 0);
+    sk.planes.push(((axes, origin), "test".into()));
+    let mut f = Feature::new("sketch", name, 0, "test");
+    f.fid = fid;
+    f.sketch = Some(sk);
+    f
+}
+
+#[test]
+fn projects_a_point_from_its_own_sketch() {
+    let mut source = sketch("reference", 12, XY, [0., 0., 0.]);
+    source.sketch.as_mut().unwrap().points.insert(7, (0., 0.03));
+    let profile = sketch("profile", 20, XZ, [0., 0.01, 0.]);
+    let mut boss = Feature::new("boss", "boss", 0, "test");
+    boss.profile = Some("profile".into());
+    boss.end_type = Some(3);
+    boss.end_point = Some((12, 7));
+    let feats = vec![source, profile, boss.clone()];
+    let spans = endrefs::target_spans(&boss, &feats, &HashMap::new());
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].0, "positive");
+    assert!((spans[0].1 - 20.).abs() < 1e-8);
+    boss.end_point = Some((12, 8));
+    assert!(endrefs::target_spans(&boss, &feats, &HashMap::new()).is_empty());
+}
+
+#[test]
+fn projects_parallel_planes_and_offsets() {
+    let profile = sketch("profile", 20, XZ, [0., 0.01, 0.]);
+    let mut boss = Feature::new("boss", "boss", 0, "test");
+    boss.profile = Some("profile".into());
+    boss.end_type = Some(5);
+    boss.depth_mm = Some(5.);
+    boss.end_plane = Some((
+        [[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]],
+        [0., 0., -0.035],
+    ));
+    let feats = vec![profile, boss.clone()];
+    let spans = endrefs::target_spans(&boss, &feats, &HashMap::new());
+    assert!(spans
+        .iter()
+        .any(|(d, s)| *d == "positive" && (s - 20.).abs() < 1e-8));
+    assert!(spans
+        .iter()
+        .any(|(d, s)| *d == "positive" && (s - 30.).abs() < 1e-8));
+    boss.end_plane = Some((XY, [0., 0., 0.035]));
+    assert!(endrefs::target_spans(&boss, &feats, &HashMap::new()).is_empty());
+}
+
+#[test]
+fn rejects_inconsistent_point_handles() {
+    let mut bytes = vec![0u8; 260];
+    let records: Vec<Record> = [
+        (0, "feature"),
+        (10, "moEndSpec_c"),
+        (20, "moPointRef_w"),
+        (30, "moCompSketchEntHandle_c"),
+        (120, "sgPointHandle"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (offset, cls))| Record {
+        offset: *offset,
+        number: i as i64,
+        cls: cls.to_string(),
+        new_class: false,
+    })
+    .collect();
+    bytes[34..36].copy_from_slice(&2u16.to_le_bytes());
+    bytes[113..117].copy_from_slice(&12u32.to_le_bytes());
+    bytes[122..128].copy_from_slice(&[0, 0, 255, 255, 255, 255]);
+    bytes[132..136].copy_from_slice(&7u32.to_le_bytes());
+    bytes[136..140].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(
+        endrefs::read_end_reference(&bytes, &records, 0, 260, &HashMap::new()).1,
+        Some((12, 7))
+    );
+    bytes[136] = 8;
+    assert_eq!(
+        endrefs::read_end_reference(&bytes, &records, 0, 260, &HashMap::new()).1,
+        None
+    );
+}
+
+#[test]
+fn up_to_next_projects_parallel_faces_in_both_directions() {
+    let profile = sketch("profile", 20, XY, [0., 0., 0.01]);
+    let mut cut = Feature::new("cut", "cut", 0, "test");
+    cut.profile = Some("profile".into());
+    cut.end_type = Some(2);
+    let faces = vec![
+        serde_json::json!({"plane_normal":[0,0,1],"point":[1,2,30]}),
+        serde_json::json!({"plane_normal":[0,0,-1],"point":[0,0,-5]}),
+        serde_json::json!({"plane_normal":[1,0,0],"point":[0,0,40]}),
+        serde_json::json!({"plane_normal":[0,0,1],"point":[0,0,30]}),
+    ];
+    assert_eq!(
+        endrefs::next_spans(&cut, &[profile, cut.clone()], &HashMap::new(), &faces),
+        vec![("negative", 15.), ("positive", 20.)]
+    );
+}
+
+#[test]
+fn reads_public_thin_cut_when_available() {
+    let Some(path) = std::env::var_os("SW2SC_T11") else {
+        return;
+    };
+    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
+    let features = sw2sc_core::features::read(&sw).expect("feature tree");
+    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
+    assert_eq!(cut.thin_mm, Some(2.0));
+    assert_eq!(cut.depth_mm, Some(3.0));
+}
+
+#[test]
+fn reads_public_up_to_next_when_available() {
+    let Some(path) = std::env::var_os("SW2SC_T09V2") else {
+        return;
+    };
+    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
+    let features = sw2sc_core::features::read(&sw).expect("feature tree");
+    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
+    assert_eq!(cut.end_type, Some(2));
+    assert!(!cut.through_all);
+    assert_eq!(cut.depth_mm, None);
+}

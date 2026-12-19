@@ -230,6 +230,8 @@ class Feature:
     through_all: bool = False    # an extrude with no distance in the file
     mid_plane: bool = False      # end type 6: the depth is the total distance about the sketch plane
     end_type: int | None = None  # moEndSpec_c type, when read
+    end_plane: tuple | None = None  # named reference plane frame
+    end_point: tuple | None = None  # sketch feature id and local point id
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
     angle_deg: float = 360.0     # a revolve's angle
@@ -479,7 +481,9 @@ def read(sw) -> list[Feature] | None:
                 f.through_all = True
             else:
                 f.depth_mm = dep * 1000
-            if f.end_type == 9:      # through all, both ways
+            if f.end_type == 2:      # up to next requires a terminating face
+                f.through_all, f.depth_mm = False, None
+            elif f.end_type == 9:      # through all, both ways
                 f.through_all = True
                 f.mid_plane = True
                 f.depth_mm = None
@@ -494,8 +498,13 @@ def read(sw) -> list[Feature] | None:
             # a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             m = re.search(r'<Extrusion ([^>]*Name="%s"[^>/]*)>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
             d5 = re.search(r'<Dimension Name="D5">([^<]*)</Dimension>', m.group(2)) if m else None
-            if d5 and ("Thin" in nm or "Thin" in m.group(1)):
+            from itertools import takewhile
+            thin_record = any(x.cls == "moThinOffsetSurfIdRep_c" for x in
+                              takewhile(lambda x: x.offset < end, recs[k + 1:]))
+            if d5 and ("Thin" in nm or "Thin" in m.group(1) or thin_record):
                 f.thin_mm = _kw_length(d5.group(1), b, r.offset, end, unit)
+            if thin_record and not f.thin_mm:
+                f.kind, f.reason = "tbd", "thin extrude's thickness not read"
         elif r.cls in (REVOLVE, REVCUT):
             f = Feature("revolve" if r.cls == REVOLVE else "revcut", nm, r.offset, r.cls,
                         profile=last_sketch.name if last_sketch else None)
@@ -779,6 +788,11 @@ def read(sw) -> list[Feature] | None:
                 if pl:
                     last_sketch.sketch.add_plane(pl, "plane of the feature using it: " + how,
                                                  first=old_file)
+        if f.kind in ("boss", "cut") and f.end_type in (3, 4, 5):
+            from .endrefs import read_end_reference
+            f.end_plane, f.end_point = read_end_reference(b, recs, k, end, by_id)
+            if f.end_type in (3, 4):
+                f.through_all, f.depth_mm = False, None
         f.fid = _fid(b, r)
         out.append(f)
     _shared_sketches(out)

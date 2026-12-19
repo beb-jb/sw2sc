@@ -882,7 +882,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 None => f.through_all = true,
                 Some(d) => f.depth_mm = Some(d * 1000.0),
             }
-            if f.end_type == Some(9) {
+            if f.end_type == Some(2) {
+                // Up to next is bounded by the first intersected face.
+                f.through_all = false;
+                f.depth_mm = None;
+            } else if f.end_type == Some(9) {
                 f.through_all = true;
                 f.mid_plane = true;
                 f.depth_mm = None;
@@ -900,12 +904,18 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             // a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             let re = Regex::new(&format!(r#"(?s)<Extrusion ([^>]*Name="{}"[^>/]*)>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
+            let thin_record = recs[k.unwrap() + 1..].iter().take_while(|x| x.offset < end)
+                .any(|x| x.cls == "moThinOffsetSurfIdRep_c");
             if let Some(c) = re.captures(&kw) {
                 if let Some(d5) = kw_dims(&c[2]).into_iter().find(|d| d.0 == "D5") {
-                    if nm.contains("Thin") || c[1].contains("Thin") {
+                    if nm.contains("Thin") || c[1].contains("Thin") || thin_record {
                         f.thin_mm = kw_length(Some(&d5.1), b, r.offset, end, &mut unit);
                     }
                 }
+            }
+            if thin_record && f.thin_mm.is_none_or(|v| v == 0.0) {
+                f.kind = "tbd".into();
+                f.reason = "thin extrude's thickness not read".into();
             }
         } else if cls == REVOLVE || cls == REVCUT {
             f = Feature::new(if cls == REVOLVE { "revolve" } else { "revcut" }, nm, r.offset, cls);
@@ -1286,6 +1296,15 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         }
                     }
                 }
+            }
+        }
+        if (f.kind == "boss" || f.kind == "cut") && matches!(f.end_type, Some(3..=5)) {
+            if let Some(k) = k {
+                (f.end_plane, f.end_point) = super::endrefs::read_end_reference(b, &recs, k, end, &by_id);
+            }
+            if matches!(f.end_type, Some(3 | 4)) {
+                f.through_all = false;
+                f.depth_mm = None;
             }
         }
         f.fid = fid(b, r);
