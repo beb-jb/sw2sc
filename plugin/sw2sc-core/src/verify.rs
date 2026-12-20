@@ -358,7 +358,8 @@ pub fn mismatch_signature(ours: Option<&Eval>, rf: Option<&Eval>) -> String {
             }
         }
     }
-    format!("close but not within 0.1 %: volume {}, area {}", pct(dv, 2), pct(da, 2))
+    // (the totals agree within REL; the shape is matched within SHAPE_REL, so show the gaps finer)
+    format!("totals, box and centre of mass agree, the shape doesn't (it must match within 1e-5 of the volume): volume {}, area {}", pct(dv, 4), pct(da, 4))
 }
 
 #[cfg(test)]
@@ -465,6 +466,23 @@ mod tests {
         let shell = Eval { volume: None, ..Default::default() };
         assert!(same_volume(Some(&shell), Some(&shell)));
         assert!(same_volume(Some(&v(0.0)), Some(&shell)));
+    }
+
+    /// A rebuild 2e-5 short whose totals, box and centre agree failed on its shape: the note says
+    /// so, with the gap to four places, not "not within 0.1 %" at +0.00 %.
+    #[test]
+    fn mismatch_within_the_totals_names_the_shape() {
+        let e = |volume: f64| Eval {
+            volume: Some(volume),
+            area: Some(6_000.0),
+            lo: Some([0.0, 0.0, 0.0]),
+            hi: Some([100.0, 50.0, 20.0]),
+            com: Some([50.0, 25.0, 10.0]),
+            ..Default::default()
+        };
+        let note = mismatch_signature(Some(&e(99_998.0)), Some(&e(100_000.0)));
+        assert!(note.starts_with("totals, box and centre of mass agree, the shape doesn't"), "{note}");
+        assert!(note.contains("volume -0.0020%, area +0.0000%"), "{note}");
     }
 
     #[test]
