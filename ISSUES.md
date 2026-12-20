@@ -36,7 +36,7 @@ set and preserve previously matched models.
 | F-002 | Custom properties → component metadata | fixed in 0.1.0 | Both containers |
 | F-003 | Feature tree recorded in metadata | fixed in 0.1.0 | Names, types, sketch use, dimensions |
 | F-004 | Geometry: read the embedded Parasolid data, write STEP into an Import feature | fixed in 0.2.0 | Open-body cases tracked as B-007 to B-010 |
-| F-005 | Mates → SolidCraft joints | open | Mate data is in `Contents/Config-0-MatesList` (binary, not yet decoded). Until then every occurrence is grounded |
+| F-005 | Mates → SolidCraft joints | open | Both converters decode and check supported mates as joints. Reference-plane sides and other layouts remain unresolved. |
 | F-006 | Bring the full feature tree across, read from the file (sketches, extrudes, cuts, revolves, fillets, holes, mirrors…) | open | Rebuilds require a complete decoded tree and comparison with the saved solid. Unresolved features and incomplete sketches remain open. Remaining geometric and search limits are tracked in the roadmap. |
 | F-007 | Configurations → SolidCraft configurations | open | Only names are kept now |
 | F-008 | Use a STEP file next to a part as its geometry when one exists | open | Stopgap before F-004; few samples have per-part STEP |
@@ -77,7 +77,7 @@ set and preserve previously matched models.
 | F-043 | Hole Wizard holes | open | Countersink, counterbore and drilled holes are supported in verified layouts, including SolidWorks 2012 parameter records. Localized parameter names and remaining placement layouts need work. |
 | F-044 | Faces SolidWorks merged (a later boss's coplanar side kept the earlier face's name) | open | spring_base_v1's Fillet1 |
 | F-045 | Full round fillets (no radius) | open | SolidCraft's fillet has no full round; two rounds of half the face's width would make the shape where the kernel allows it. Key Way's Fillet2 |
-| F-046 | Draft | open | Planar draft candidates have matching checked prefixes. Move Face excludes the direction line's wrapper from selected faces and tries orthogonal planar translations. CTC 03 has no verified complete match; direction references, curved drafts and inherited face mappings remain open. |
+| F-046 | Draft | open | Planar draft candidates have matching checked prefixes. Move Face excludes the direction line's wrapper from selected faces and tries orthogonal planar translations. The complete solid has no verified match; direction references, curved drafts and inherited face mappings remain open. |
 
 | F-047 | Arcs read as circles (one handle point each) | open | Some one-ended arcs and circles remain ambiguous. Region and chain records do not always supply the missing point or a unique curve type. Investigate record evidence and tangency before choosing a reading. |
 | F-048 | Vault window on macOS and Linux | open | macOS and Linux folder dialogs, file-manager actions and SolidCraft launch paths were added in 0.19.0. Native desktop verification remains open. |
@@ -88,7 +88,7 @@ set and preserve previously matched models.
 | F-053 | More of the package's metadata | open | Taken over: custom and first-configuration properties, material, core properties. Not yet: other configurations' properties, the cut list, the preview image, appearances per face |
 | F-054 | Thicken a surface by a thickness | open | `moThicken_c` with a thickness in KeyWords (seen on surfaces from blends and 3D sketches). The kind with no thickness, a closed surface's volume taken out or added, is converted (Rust) |
 | F-055 | An extrude on a sheet's edge, one sheet thick (a flat extension), as a tab | in progress | Built as a tab on a sketch of its outline in the sheet's plane where sketched bends follow (Unreleased): the seven parts with it now fold. SolidCraft keeps an extrude joined to a sheet out of the sheet (a later sheet metal feature rebuilds the body without it), so a sketched bend on it is refused ("the fold line must lie on a flat face of the sheet"). The same strip as `sheet.tab` in the sheet face's plane folds (checked on 0.56.0). Needs a tab sketch made from the extrude's profile and depth; 3 of 544 sheet metal parts |
-| F-056 | Sheet metal and the rebuild work of `feature/sheet-metal` in the Python converter | not planned here | Decided 2026-12-06: this work is handed on in Rust only (`plugin/sw2sc-core`), not ported to the Python reference. Besides sheet metal it covers sketch reading, fillets, drafts, extrudes, patterns, the rebuild search, assemblies and mates, so `compare_features.py` / `compare_designs.py` differ on parts that use them. Anyone keeping Python in step can port it from the Rust code and its working-log entries |
+| F-056 | Sheet metal and feature parity in the Python converter | open | Python now covers supported sketches, blends, sheet features, search, assembly joints and patterns. Remaining candidate ordering and fallback differences require end-to-end checks. |
 
 ## Bugs and known problems
 

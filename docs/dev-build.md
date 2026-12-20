@@ -30,14 +30,18 @@ and checkout commit with each measurement.
 Unset `SOLIDCRAFT_SRC` when running tests that create temporary checkouts so those tests can
 discover their own checkout. Set it for rebuild measurements against the verified release.
 
-The native rebuild of NIST CTC 01 (2018) now passes the geometry gate after the
+A native rebuild now passes the geometry gate after the
 search tries the recorded non-origin hole placements. The candidate's volume and
 area are within 0.1% of the reference, and both geometric differences pass the
 same tolerance. The reader retains the earlier placement candidates.
 
-The Python suite passed 234 tests with 12 skipped. The release Rust suite passed
-120 tests. The current work also improves agreement between the Python and Rust
-sketch relation writers. Further differences remain in the broader reader comparison.
+The PR 17 integration passed 364 pytest cases with 29 skipped, 264 unittest cases with
+29 skipped, and 194 release Rust tests. The release WASM built and nine host cases
+passed. The paired 22-part regression retained 16 matches with zero losses. Across
+393 public inputs, the feature comparison found 27 differences and 30 shared
+rejections. The design comparison found 67 differences and 30 shared rejections.
+STEP entity-sequence agreement alone does not establish geometric equivalence.
+See the [working log](development-status.md) for the scope and remaining checks.
 
 The NIST table below records an earlier full run. Its counts are historical until
 the full set has been rerun with the current changes.

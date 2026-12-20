@@ -5,6 +5,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Changed
+- Aligned Python sketch, blend, sheet-feature and placement handling with Rust in supported cases.
+  Assembly references retain their saved paths when names repeat. Remaining reader, search and
+  joint differences are tracked in the roadmap.
+- Replaced filename-dependent regression cases with synthetic records and geometry. Clean-room
+  findings use independently examined files and public format specifications.
+
 ### Added
 - **Draft** (`moDraft_c`) of one face comes across as SolidCraft's draft: its angle from its angle
   parameter (or KeyWords' D1), the neutral face and the face it tilts from its face references
@@ -12,7 +19,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   neutral face's group first). The rebuild tries each flat face of the body so far that meets
   another at a right angle, tilted about where they meet, pulled either way along the other's
   normal. A draft of several faces stays to be done.
-- **Convert to sheet metal** (`moSolidToSheetMetal_c`, Rust converter only) comes across as
+- **Convert to sheet metal** (`moSolidToSheetMetal_c`) comes across as
   SolidCraft's sheet.convert of the body so far, with the part's sheet metal settings. Its bends'
   edges come from the bend records that follow it (one edge each, read as a fillet's: two faces,
   then the faces at its ends) and are found as a fillet's are, each bend on an edge of its own
@@ -28,11 +35,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   the rebuild tries each straight edge between a flat strip across the sheet (as wide as the
   sheet is thick, as long as the edge) and a larger flat face square to it, the longest first,
   those as long as its profile sketches are wide where they are known.
-- **Delete/keep bodies** (`moDeleteBody_c`, Rust converter only) comes across as SolidCraft's
+- **Delete/keep bodies** (`moDeleteBody_c`) comes across as SolidCraft's
   remove: which bodies it removes the rebuild finds (each body so far, or all but one where
   there are more than two). Before it, the search's volume bounds are off.
-- **Hole Wizard slots** (`Ø8.5 (8.5) Diameter Slot1`, in German `... Langloch1`; Rust converter
-  only): their placement sketch holds each slot's centre line, the name its width. Each now comes
+- **Hole Wizard slots:** their placement sketch holds each slot's centre line, the name its width. Each now comes
   across as a cut of a slot outline round that line (two lines and two half circles, the line
   construction), as deep as the hole or through; lines there that meet others (a chain placing
   the slot from the origin) are helpers, made construction too. They were holes at stray sketch
@@ -47,10 +53,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   takes nothing from the solid is on the wrong plane and no longer passed over as a feature that
   adds nothing.
 - **Thicken with no thickness** (`moThicken_c` whose KeyWords show no dimension: the volume a
-  closed surface bounds, Rust converter only) comes across as SolidCraft's stitch of the surface
+  closed surface bounds) comes across as SolidCraft's stitch of the surface
   into a solid, then a combine with the solid: cut or join, and which body is which, the rebuild
   finds. A surface thickened by a thickness is not converted yet.
-- **Sheet metal (Rust converter only, the Python to follow):** the part's sheet metal settings
+- **Sheet metal:** the part's sheet metal settings
   (`moTemplateSheetMetal_c`: thickness, bend radius, K-factor from KeyWords; the body's own
   thickness where its `moSheetMetal_c` overrides it) become the design's sheet metal rule; a
   base flange (`moSMBaseFlange_c`) comes across as SolidCraft's contour flange (open sketch) or
@@ -209,7 +215,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Recover a uniquely measured circle or arc dimension in Rust when its handle is unresolved, matching the Python writer.
 - Try planar draft sides and a neutral end from different earlier extrudes, including blind extrude ends that have been consumed by later features.
 - Try the exterior of a divided straight-line sketch and bounded planar draft selections from the same earlier extrude. Both remain subject to the full geometry check.
-- Recover inherited fillet edges where a cut meets an earlier side, reject unchanged cuts, and search alternative sketch frames. CTC 01 now rebuilds with its editable feature tree.
+- Recover inherited fillet edges where a cut meets an earlier side, reject unchanged cuts, and search alternative sketch frames. A checked layout now rebuilds with its editable feature tree.
 - Match shifted sketch relation handles across Python and Rust using the sketch's geometric evidence.
 - Try recorded non-origin hole placements when a placement sketch also contains an origin.
 - Keep unresolved features and incomplete sketches out of the completed rebuild count.

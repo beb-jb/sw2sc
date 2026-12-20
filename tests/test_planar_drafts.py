@@ -9,7 +9,8 @@ from sw2sc.drafts import _extrude_end_planes, planar_candidates, planar_selectio
 
 def test_prefix_excludes_later_sketches_when_a_feature_is_pending():
     from sw2sc import verify
-    tree = [SimpleNamespace(name=n) for n in ("Sketch", "Move", "Later sketch")]
+    tree = [SimpleNamespace(name=n, kind=k) for n, k in
+            (("Sketch", "sketch"), ("Move", "move"), ("Later sketch", "sketch"))]
     with patch.object(verify.features, "design", return_value={"pending": "Move"}) as design:
         with patch.object(verify, "_evaluate_design", return_value={"volume": 1}):
             result, measured = verify._prefix("part", tree, {}, {}, True, {}, "Move", "cli", "tmp")

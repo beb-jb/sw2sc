@@ -62,6 +62,12 @@ class SignatureTests(unittest.TestCase):
 
 
 class CheckoutTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        source = mock.patch.dict(os.environ, {"SOLIDCRAFT_SRC": ""})
+        source.start()
+        self.addCleanup(source.stop)
+
     def checkout(self):
         tmp = tempfile.mkdtemp(prefix="sw2sc-k-")
         with open(os.path.join(tmp, "Cargo.toml"), "w", encoding="utf-8") as fh:

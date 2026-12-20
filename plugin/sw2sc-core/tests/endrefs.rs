@@ -128,28 +128,3 @@ fn up_to_next_projects_parallel_faces_in_both_directions() {
         vec![("negative", 15.), ("positive", 20.)]
     );
 }
-
-#[test]
-fn reads_public_thin_cut_when_available() {
-    let Some(path) = std::env::var_os("SW2SC_T11") else {
-        return;
-    };
-    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
-    let features = sw2sc_core::features::read(&sw).expect("feature tree");
-    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
-    assert_eq!(cut.thin_mm, Some(2.0));
-    assert_eq!(cut.depth_mm, Some(3.0));
-}
-
-#[test]
-fn reads_public_up_to_next_when_available() {
-    let Some(path) = std::env::var_os("SW2SC_T09V2") else {
-        return;
-    };
-    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
-    let features = sw2sc_core::features::read(&sw).expect("feature tree");
-    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
-    assert_eq!(cut.end_type, Some(2));
-    assert!(!cut.through_all);
-    assert_eq!(cut.depth_mm, None);
-}

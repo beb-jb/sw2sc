@@ -19,24 +19,26 @@ required checks.
 
 | Work | Result |
 |---|---|
-| [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the supplied T02, T03 and T04 cases. |
+| [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the checked point, plane and offset layouts. |
+| [Issue #6](https://github.com/bobthecooldad/sw2sc/issues/6) and [#12](https://github.com/bobthecooldad/sw2sc/issues/12) | Opposing blind depths rebuild in the checked unequal and equal cases. |
 | [Issue #7](https://github.com/bobthecooldad/sw2sc/issues/7) | The supplied up-to-next cut rebuilds with a parallel end face. |
 | [Issue #8](https://github.com/bobthecooldad/sw2sc/issues/8) | The supplied thin cut rebuilds from its saved thickness. |
-| Closed-profile recovery | Both readers recover a closed sketch when its recorded arc centre and point-handle centre have distinct IDs at the same position. The checked CTC 05 first extrusion now builds. |
+| Closed-profile recovery | Both readers recover a closed sketch when its recorded arc centre and point-handle centre have distinct IDs at the same position. A checked prefix now builds its first extrusion. |
 | F-039 | Older segment endpoints and construction centrelines are resolved in Python and Rust. Released in 0.19.0. |
 | F-014 | Body and face colours survive verified single-body feature rebuilds. Released in 0.19.1. |
-| F-006, B-021, B-030 | CTC 01 (2018) rebuilds as an editable tree in Python, native Rust and the WASM host. Both geometry differences and exact face comparison pass. Reference-edge ranking and recorded hole placements guide ambiguous searches. |
+| F-006, B-021, B-030 | A checked later-format layout rebuilds as an editable tree in Python, native Rust and the WASM host. Both geometry differences and exact face comparison pass. Reference-edge ranking and recorded hole placements guide ambiguous searches. |
 | B-028, F-038 | Older point and line dimension references now use their saved measures. The public audit recovered 33 point and 14 line dimensions without losing a previously delivered dimension. Unique circle recovery agrees across Python and Rust. |
-| F-038 | Two independently dimensioned symmetric pairs now corroborate a missing construction reference in both readers. The checked CTC 02 sketch retains D1 and D4, and its first extrusion passes two-way geometry comparison against the previous build. |
+| F-038 | Two independently dimensioned symmetric pairs now corroborate a missing construction reference in both readers. A checked sketch retains the recovered dimensions, and its first extrusion passes two-way geometry comparison against the previous build. |
 | F-006, F-036 | Straight 3D sketch segments are written when two recorded endpoints agree with a non-construction segment. General 3D curves and path references remain open. |
 | F-036 | A damaged 3D point record leaves its named lines unresolved while independently corroborated straight segments remain available. The sketch stays partial. |
-| F-046 | Bounded planar draft candidates match the checked CTC 02 and CTC 05 prefixes. Move Face records retain distinct source faces. Face-frame projection recovers a degenerate CTC 03 sketch and aligns the checked hole with its reference axis. CTC 03 has no verified complete match. |
+| F-046 | Bounded planar draft candidates match checked prefixes. Move Face records retain distinct source faces. Face-frame projection recovers a degenerate sketch frame. A complete match for the remaining Move Face case is unverified. |
 | F-032 | The checked variable-fillet layouts retain selected face pairs and named radii in both readers. The association of radii with edge ends remains open. |
 | B-028, F-038 | The readers retain offsets for uniquely paired open paths with straight end caps and dimensioned source curves. Ambiguous paths remain unresolved. |
 | B-028, F-038 | Completed directed-angle matching and unique parallel offset validation. Four dimensions were recovered in two public sketches, with their recorded points unchanged. |
 | Reader and writer integration | Repeated Rust dimension handles restore the original curve mapping. Python reader and writer imports work in either order. |
+| F-056 | Python now reads and writes supported sheet features, blends, assembly joints and patterns, and checks bounded search candidates. Remaining differences are tracked below. |
 
-The public issue fixtures and the existing opposing-depth cases pass the native and plugin
+The checked issue layouts and opposing-depth cases passed the native and plugin
 host geometry checks. These results cover the verified layouts. Angled or curved end faces
 and unequal two-sided thin walls remain open under F-035.
 The completed scopes above are recorded individually. Broader issues with remaining cases
@@ -86,10 +88,10 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-006 | Equal and unequal opposing blind boss depths are verified in the native and WASM Ampoule and T06 builds. Check depth echoes across other layouts and end conditions. | TBD |
-| F-035 | Surface and offset end references and angled ends remain open. The checked CTC 05 first extrusion builds; its later surface termination still needs independent verification. | TBD |
-| F-006 | NIST FTC 08: fully decoded but times out. Profile the search and prune impossible prefixes; do not call a larger timeout a fix. | TBD |
-| F-006, F-035 | NIST CTC 04: all 105 evaluated builds miss. Recheck after end-condition work, then compare holes and cuts against the saved solid. | TBD |
+| F-006 | Equal and unequal opposing blind boss depths are supported by checked native and WASM builds. Check depth echoes across other layouts and end conditions. | TBD |
+| F-035 | Surface and offset end references and angled ends remain open. A checked prefix builds while its later surface termination needs independent verification. | TBD |
+| F-006 | A fully decoded layout times out. Profile the search and prune impossible prefixes. | TBD |
+| F-006, F-035 | A fully decoded layout misses all evaluated builds. Recheck after end-condition work, then compare holes and cuts against the saved solid. | TBD |
 | F-006 | General no-build cases: use `FACE_ID_2001`, mismatch signatures and prefix pruning for reproducible diagnoses. Some decoded fillet cases time out before a complete candidate and need prefix profiling. | TBD |
 | B-030 | Native-matching revolved geometry rejected by the read-only host's face comparison. Obtain exact non-analytic surface evidence or host support; do not relax the threshold. | TBD |
 
@@ -97,7 +99,7 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-046 | Planar draft candidates match the checked CTC 02 and CTC 05 prefixes. Move Face now excludes the direction line's wrapper from selected faces and tries bounded orthogonal translations. CTC 03 has no verified complete match. Direction references, inherited face mappings and curved drafts remain open. | TBD |
+| F-046 | Planar draft candidates match checked prefixes. Move Face excludes the direction line's wrapper from selected faces and tries bounded orthogonal translations. A complete match remains unverified. Direction references, inherited face mappings and curved drafts remain open. | TBD |
 | F-034 | Rigid body moves are written. Both readers skip non-finite candidates and prefer a transform after a possible frame. The checked transforms remain unchanged. Decode the remaining face selections before writing them. | TBD |
 | B-007, B-009, B-010, B-012, B-013 | Thread-like windings, self-intersecting tori, trimmed cones and unsupported blends: make small public reproductions and establish upstream evidence. | TBD |
 
@@ -110,7 +112,8 @@ Core part conversion comes first.
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | TBD |
+| F-005 | Both converters handle assembly components, placements and supported joints. Reference-plane mate sides and other layouts need further verification. | TBD |
+| F-056 | Continue Python and Rust parity for sheet features, pattern selection, rebuild search and assembly joints. Reference-based candidate ranking, tab translation, rounded-edge setbacks and some solid-copy fallbacks remain open. Investigate differing STEP shell edge topology and SolidCraft measurement failures before claiming geometric equivalence. | TBD |
 | F-007, F-013 | Configurations and geometry beyond the first configuration. | TBD |
 | F-012 | Consistent SolidWorks Y-up to SolidCraft Z-up conversion across geometry and placements. | TBD |
 | F-010, F-022, B-016 | Virtual components, linked-subassembly visibility and component visibility. | TBD |

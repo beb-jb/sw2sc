@@ -123,10 +123,10 @@ fn close(x: f64, y: f64) -> bool {
 pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
     let nz = |v: Option<f64>| v.is_some_and(|x| x != 0.0);
-    if !nz(a.volume) || !a.errors.is_empty() || !nz(a.area) || !nz(b.area) {
+    if !a.errors.is_empty() || !nz(a.area) || !nz(b.area) || nz(a.volume) != nz(b.volume) {
         return false;
     }
-    // a reference imported as open faces has no volume: its area and box still say it all
+    // An open shell may have zero volume, but it cannot match a solid.
     if nz(b.volume) && !close(a.volume.unwrap(), b.volume.unwrap()) {
         return false;
     }
@@ -158,7 +158,11 @@ pub fn shape_differences_within(extra: Option<f64>, missing: Option<f64>, refere
 
 /// Metric agreement followed by actual geometric difference in both directions.
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
-    let Some(volume) = ev.evaluate(reference).and_then(|r| r.volume).filter(|v| *v != 0.0) else { return false };
+    let Some(reference_eval) = ev.evaluate(reference) else { return false };
+    // An open shell has no volume to difference. Exact faces are still required.
+    let Some(volume) = reference_eval.volume.filter(|v| *v != 0.0) else {
+        return same_shape_by_faces(ev, reference, candidate);
+    };
     let extra = ev.difference_volume(candidate, reference);
     let missing = ev.difference_volume(reference, candidate);
     let tolerance = REL * volume.abs().max(1.0);
@@ -439,6 +443,24 @@ mod tests {
 mod same_tests {
     use super::{eval_from, same};
     use serde_json::json;
+
+    #[test]
+    fn aggregate_centres_and_open_shells_are_checked() {
+        let body = json!({"total": {"volume_mm3": 4, "area_mm2": 8}, "bodies": [
+            {"name": "a", "volume_mm3": 3, "center_of_mass": [0, 0, 0], "bbox": {"min": [0, 0, 0], "max": [8, 4, 2]}},
+            {"name": "b", "volume_mm3": 1, "center_of_mass": [8, 4, 0]}
+        ]});
+        let solid = eval_from(&body);
+        assert_eq!(solid.com, Some([2.0, 1.0, 0.0]));
+        let mut shifted = solid.clone();
+        shifted.com = Some([4.0, 1.0, 0.0]);
+        assert!(!same(Some(&solid), Some(&shifted)));
+        let mut shell = solid.clone();
+        shell.volume = Some(0.0);
+        assert!(same(Some(&shell), Some(&shell)));
+        assert!(!same(Some(&shell), Some(&solid)));
+        assert!(!same(Some(&solid), Some(&shell)));
+    }
 
     #[test]
     fn centre_of_mass_tells_two_ends_apart() {

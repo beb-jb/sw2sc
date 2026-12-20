@@ -388,8 +388,7 @@ pub struct Feature {
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,
     /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
-    /// reaches its per-side depths each way about the plane (ampoule's Extrusion2, its pins
-    /// y +/-10 mm from D1 +10 and D2 -10).
+    /// reaches its per-side depths each way about the plane.
     pub both_ways: bool,
     /// A both-ways extrude's decoded sides: [(name, sign, mm)], the file's own per-direction
     /// depths. Empty unless `both_ways` is set. Mirrors sw2sc Feature.depth_sides_mm.

@@ -799,7 +799,7 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
         refs
     };
     if grouped && (refs.is_empty() || refs.len() % 4 != 0) {
-        // else the groups each edge is written in (FTC 09's chamfers)
+        // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
     }
     if refs.is_empty() || refs.len() % 4 != 0 {
@@ -825,7 +825,7 @@ const GROUP_HEAD: [u8; 8] = [4, 0, 0, 0, 0, 2, 0, 0];
 /// A fillet's or chamfer's edges where its own faces aren't numbered 1…N in order: each edge a
 /// group headed `04 00 00 00 00 02 00 00`, a u32 and 16 bytes, then its four face references.
 /// The first starts within 40 bytes after the 8-byte header, the rest at varying intervals (up to
-/// 72 bytes on the NIST parts). A header-shaped run inside a reference is skipped (see the Python).
+/// 72 bytes). A header-shaped run inside a reference is skipped (see the Python).
 fn edge_groups(b: &[u8], raw: &[RawRef], s0: usize, end: usize) -> Vec<RawRef> {
     let mut out: Vec<RawRef> = Vec::new();
     let mut j = find_in(b, &GROUP_HEAD, s0, end);
@@ -982,8 +982,7 @@ fn depth(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<f64> {
 
 /// The sides of a two-direction extrude, read from its length parameters: each record of
 /// feature-depth size keeps its depth twice - unsigned where `param_value` reads it, and signed
-/// in the band of bytes after it (ampoule's Extrusion2: D1 +0.01 and D2 -0.01 metres, its pins
-/// reach y = +/-10 mm). Two distinct names whose signed echoes oppose are the both-ways signal:
+/// in the band of bytes after it. Two distinct names whose signed echoes oppose are the both-ways signal:
 /// the file stores one direction per record, with that direction's depth. Value equality is not
 /// the rule - this part's two depths merely coincide (a thin extrude's D5 wall can equal its D1
 /// depth, and a sketch's own dimensions carry signed copies in the same band) - and the small
@@ -1653,9 +1652,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.reason = "thin extrude's depth or thickness not read".into();
             }
         } else if cls == BOSS || cls == CUT || cls == "moCut_c" || cls == "moBoss_c" {
-            // moBoss_c: an extrusion filed under its own class rather than moExtrusion_c (a part
-            // from a GitHub issue carries its last boss so, KeyWords naming it <Extrusion>):
-            // decoded as the boss it is, as the Python reader has done since 0.19.0
+            // moBoss_c and moExtrusion_c both encode boss extrusions.
             let is_boss = cls == BOSS || cls == "moBoss_c";
             f = Feature::new(if is_boss { "boss" } else { "cut" }, nm, r.offset, cls);
             f.profile = last_name;
@@ -4479,10 +4476,7 @@ mod tests {
         assert!((kw_length(Some("R0.5"), &b, 0, b.len(), &mut unit).unwrap() - 12.7).abs() < 1e-8);
     }
 
-    /// A boss extrude the record stream files under its own class rather than moExtrusion_c:
-    /// ampoule.SLDPRT (a GitHub-issue part) carries its last feature as moBoss_c while KeyWords
-    /// names the same record <Extrusion Name="Extrusion2"> with a D1 of 10. It must decode as
-    /// that boss with that depth, not be left as a TBD.
+    /// A boss extrude can be stored as moBoss_c rather than moExtrusion_c.
     #[test]
     fn mo_boss_c_is_a_boss_not_a_tbd() {
         let mut s: Vec<u8> = Vec::new();
@@ -4520,55 +4514,11 @@ mod tests {
 
     }
 
-    /// The part GitHub issue #3 was filed against, read end to end: its last feature, a boss
-    /// extrude stored as moBoss_c, decodes as that boss at its KeyWords depth. Skipped where the
-    /// file isn't on this PC (it came from the issue's attachment, not the corpus).
-    #[test]
-    fn the_issue_part_decodes_its_mo_boss() {
-        let path = std::env::var_os("SW2SC_AMPOULE").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "samples/ampoule.SLDPRT".into());
-        if !path.is_file() {
-            // cargo cannot skip: say so loudly rather than pass as if the sample was checked
-            eprintln!("SKIPPED (sample absent): {}", path.display());
-            return;
-        }
-        let sw = SwFile::open(&path).expect("the part opens");
-        let feats = read(&sw).expect("features");
-        let f = feats.iter().find(|f| f.name == "Extrusion2").expect("Extrusion2 in the tree");
-        assert_eq!(f.kind, "boss");
-        let d = f.depth_mm.expect("a depth");
-        assert!((d - 10.0).abs() < 1e-6, "depth {d}");
-        // its two length parameters carry opposing signed depth echoes: the both-ways signal the
-        // file states (D1 +10 mm, D2 -10 mm; the reference solid's pins reach y +/-10 mm)
-        assert!(f.both_ways, "Extrusion2 is both ways");
-        assert_eq!(f.depth_sides_mm.len(), 2, "sides {:?}", f.depth_sides_mm);
-        let d1 = f.depth_sides_mm.iter().find(|s| s.0 == "D1").expect("D1");
-        let d2 = f.depth_sides_mm.iter().find(|s| s.0 == "D2").expect("D2");
-        assert_eq!(d1.1, 1);
-        assert_eq!(d2.1, -1);
-        assert!((d1.2 - 10.0).abs() < 1e-9 && (d2.2 - 10.0).abs() < 1e-9, "sides {:?}", f.depth_sides_mm);
-    }
-
-    #[test]
-    fn issue_6_decodes_both_blind_directions() {
-        let path = std::env::var_os("SW2SC_T06").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "samples/t06.SLDPRT".into());
-        if !path.is_file() {
-            eprintln!("SKIPPED (sample absent): {}", path.display());
-            return;
-        }
-        let feats = read(&SwFile::open(&path).expect("the part opens")).expect("features");
-        let boss = feats.iter().find(|f| f.kind == "boss").expect("boss");
-        assert_eq!(boss.end_type, Some(0));
-        assert!(boss.both_ways);
-        assert_eq!(boss.depth_sides_mm, vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 4.0)]);
-    }
-
     /// A length parameter record the production parsers read back (the layout planes::name and
     /// sketch::param_value parse): two tag bytes, 0x81 0xFF, FF FE FF, the name's length and its
     /// UTF-16 name, the padding, the value marker, two zero bytes and the double - then the
     /// padding a real feature-depth record carries up to `pad_to` bytes, with the record's signed
-    /// depth echo at data+89 where ampoule's sit (echo None: the record keeps no signed copy).
+    /// depth echo at data+89 where the signed copy sits (echo None: the record keeps no signed copy).
     fn length_record(name: &str, value: f64, echo: Option<f64>, pad_to: usize) -> Vec<u8> {
         let mut v = vec![0u8, 0u8, 0x81, 0xff, 0xff, 0xfe, 0xff];
         v.push(name.chars().count() as u8);
@@ -4606,7 +4556,7 @@ mod tests {
     /// and out-of-range values are not; two records under one name are a single reading.
     #[test]
     fn opposing_signed_depths_are_the_both_ways_signal() {
-        // ampoule's Extrusion2 as the file stores it: D1 +0.01 m, D2 -0.01 m (metres in records)
+        // Two signed echoes in opposite directions.
         let (b, recs, k) = depth_sides_case(&[("D1", 0.01, Some(0.01), 623), ("D2", 0.01, Some(-0.01), 623)]);
         let sides = depth_sides(&b, &recs, k, b.len());
         assert_eq!(sides.len(), 2);

@@ -3108,8 +3108,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         (Some((plo, phi)), Some(lo), Some(hi)) => (0..3).all(|k| (lo[k] - plo[k]).abs() <= box_tol && (hi[k] - phi[k]).abs() <= box_tol),
                         _ => true,
                     };
-                    if (v - vol).abs() <= SAME * vol.max(1.0) && same_box {
-                        if unchanged.is_none() && nth < unflipped {
+                    if extrude_unchanged(vol, v, &f.kind, op) && same_box {
+                        if unchanged.is_none() && nth < unflipped && can_keep_unchanged_extrude(&f.kind, op) {
                             unchanged = Some((c2.clone(), p_to.clone(), r.volume));
                         }
                         continue;

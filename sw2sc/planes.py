@@ -66,7 +66,7 @@ def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
             v = struct.unpack_from("<12d", b, t)
             ft = ((v[0:3], v[3:6], v[6:9]), v[9:12])
         else:
-            ft = (FRONT, (0.0, 0.0, 0.0))
+            ft = (FRONT, _square_plane_origin(b, recs, r.offset) or (0.0, 0.0, 0.0))
         by_off[r.offset] = ft
         tail = b[end:end + 10]
         if len(tail) == 10 and tail[:7] == bytes(7) and tail[7] in (0x40, 0xC0):
@@ -94,6 +94,32 @@ def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
     if not by_id:
         by_id = _standard_planes_by_name(b)
     return by_id, by_off
+
+
+def _square_plane_origin(b: bytes, recs: list, off: int):
+    """Read the origin of an unrotated plane from its face record or its byte layout."""
+    for r in recs:
+        if r.offset <= off:
+            continue
+        if r.offset >= off + 1500 or not (r.cls.startswith("pre") or r.cls == "moFaceRefPlnData_c"):
+            break
+        if r.cls == "moFaceRefPlnData_c":
+            start = _data_start(b, r)
+            if start + 48 > len(b):
+                return None
+            v = struct.unpack_from("<6d", b, start)
+            if abs(v[3]) < 1e-9 and abs(v[4]) < 1e-9 and abs(abs(v[5]) - 1) < 1e-9 and \
+                    all(math.isfinite(c) and abs(c) < 100 for c in v[:3]) and v[2] != 0:
+                return (0.0, 0.0, v[2])
+            return None
+    nxt = next((r.offset for r in recs if r.offset > off and r.cls in ("moCompRefPlane_c", "moRefPlane_c")), len(b))
+    stop = min(off + 600, nxt, len(b)) - 48
+    for start in range(off, stop + 1):
+        v = struct.unpack_from("<6d", b, start)
+        if v[3] == 0 and v[4] == 0 and abs(v[5]) == 1 and v[2] != 0 and \
+                all(c == 0 or 1e-6 <= abs(c) < 100 for c in v[:3]):
+            return (0.0, 0.0, v[2])
+    return None
 
 
 _NAME_TAG = bytes((0xFF, 0xFE, 0xFF))
@@ -179,8 +205,7 @@ def _face_frame_at(b: bytes, s0: int):
     # its side faces came out mirrored): a second candidate, which the rebuild check chooses
     if sum(p * q for p, q in zip(y, y2)) < 0:
         z2 = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
-        # and the first turned half round in its plane (NIST CTC 03's Sketch3 on a side face is
-        # drawn so: x the other way, its normal the face's)
+        # Also try the frame turned half a turn about the face normal.
         turned = ((tuple(-c for c in x), tuple(-c for c in y2), n), origin)
         return [first, ((x, y, z2), origin), turned]
     return first
@@ -372,8 +397,13 @@ def _plane_inside(b, recs, s, e, by_id, by_off):
 
 
 def _sketch_plane(b, recs, k, by_id, by_off):
-    """The plane of the sketch whose record is recs[k]: the plane reference written right before
-    it (checked against the sketches' dimension normals: 68 of 73 agree)."""
+    """Read the plane reference before the sketch, including an external component's frame."""
+    if k >= 2 and recs[k - 1].cls == "moContextUnitComponent_c" and recs[k - 2].cls == "moCompRefPlane_c" \
+            and recs[k].offset - recs[k - 2].offset < 1500:
+        t = next(_triads(b, recs[k - 2].offset, recs[k].offset), None)
+        if t is not None and t + 96 <= len(b):
+            v = struct.unpack_from("<12d", b, t)
+            return ((v[0:3], v[3:6], v[6:9]), v[9:12]), "plane of the part it was drawn on in the assembly"
     j = k - 1
     while j >= 0 and recs[j].cls.startswith("pre") and recs[k].offset - recs[j].offset < 600:
         j -= 1
@@ -397,6 +427,9 @@ def _sketch_plane(b, recs, k, by_id, by_off):
         cands = _face_candidates(b, recs, after, after + 1500)
         if cands:
             return cands, "face the sketch is on, its axes tried"
+        on = _origin_normal_plane(b, recs, after)
+        if on:
+            return on, "plane by origin and normal, its axes tried"
         return None, "sketch on a face: plane not read"
     if pid in by_id:
         return by_id[pid], f"plane feature {pid}"

@@ -22,6 +22,11 @@ MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
 _FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$")
+_NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
+_PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$")
+_SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
+_CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
+_TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
 def _split(name: str) -> list:
@@ -37,18 +42,72 @@ def _split(name: str) -> list:
     return parts + [cur]
 
 
-def _faces(name: str):
+def _faces(name: str, design: dict | None = None):
     """(kind, feature id, which) for each face: a side from a sketch curve, an end face (start
     or top), or a fillet's blend, named by the edge it rounds."""
+    features = {f["id"]: f for f in (design or {}).get("features", []) if "id" in f}
+    parts = _split(name or "")
     out = []
-    for part in _split(name or ""):
+    for part in parts:
+        m = _NUMBERED_FACE.fullmatch(part)
+        if m:
+            out.append(("side", int(m[1]), "face:" + m[2]))
+            continue
+        m = _PAST_FACE.fullmatch(part)
+        if m:
+            out.append(("side", int(m[1]), m[2]))
+            continue
+        m = _SHEET_FACE.fullmatch(part)
+        if m and design is not None:
+            fid, what, curve = int(m[1]), m[2], m[3] or ""
+            if what.startswith("end"):
+                cut = _CUT_FACE.search(part)
+                if cut and int(cut[1]) != fid:
+                    out.append(("side", int(cut[1]), cut[2]))
+                    continue
+                tab = _TAB_FACE.search(part)
+                if tab and int(tab[1]) != fid:
+                    out.append(("side", int(tab[1]), what))
+                    continue
+            kind = features.get(fid, {}).get("type")
+            nested = not curve or curve.startswith("F")
+            if nested and kind == "sheet_flange" and what in ("top", "bottom"):
+                face = ("end", fid, what)
+            elif nested and kind == "sheet_flange" and what in ("end0", "end1", "far", "near"):
+                face = ("side", fid, what)
+            elif what in ("top", "bottom") and not curve and kind is not None and not kind.startswith("sheet_"):
+                face = ("end", fid, what)
+            elif what in ("top", "bottom", "far", "near") and nested:
+                face = ("side", fid, what + ":" + curve)
+            elif what in ("top", "bottom"):
+                face = ("side", fid, curve)
+            elif what in ("far", "near"):
+                face = ("side", fid, what + ":" + curve)
+            elif what in ("end0", "end1"):
+                face = ("end", fid, what)
+            else:
+                face = ("bend", fid, what + ":" + curve)
+            out.append(face)
+            continue
         m = _FACE.match(part)
         if not m:
             return None
         fid = int(m.group(1))
         out.append(("side", fid, m.group(2)) if m.group(2) else ("end", fid, m.group(3)) if m.group(3)
                    else ("blend", fid, m.group(4)))
-    return tuple(out) if len(out) == 2 else None
+    if len(out) != 2:
+        return None
+    # A chamfer's new face is named by the two faces of the edge it cut.
+    # It is a blend of that edge, just like a fillet's explicitly named face.
+    if design and any(p.endswith("]") for p in parts):
+        chamfers = [(fid, f.get("edge_names", [])) for fid, f in features.items() if f.get("type") == "chamfer"]
+        for i, part in enumerate(parts):
+            for fid, names in chamfers:
+                for edge in names:
+                    ab = _split(edge)
+                    if len(ab) == 2 and part in (f"{ab[0]}#[{ab[1]}]", f"{ab[1]}#[{ab[0]}]"):
+                        out[i] = ("blend", fid, edge)
+    return tuple(out)
 
 
 def body_faces(design: dict, cli: str, tmp: str) -> list | None:
@@ -113,7 +172,7 @@ def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, record
                 records.append(e)
             if raw is not None and e.get("mid") is not None:
                 raw.append((e["mid"], e.get("name")))
-            fc = _faces(e.get("name"))
+            fc = _faces(e.get("name"), design)
             if fc:
                 edges.append((fc, e["mid"], e["name"]))
     return edges
@@ -333,8 +392,15 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
         return []
     every = sc
     smooth = _smooth_pairs(prefix)
-    sc = [e for e in sc if not (all(x[0] == "side" for x in e[0]) and
-                                (e[0][0][1], frozenset((e[0][0][2], e[0][1][2]))) in smooth)]
+    def sharp(edge):
+        a, b = edge[0]
+        if a[0] == b[0] == "side" and a[1] == b[1]:
+            # A periodic face's seam and two halves of the same numbered
+            # sheet face are not sharp edges.
+            if a[2] == b[2] or a[2].startswith("face:") and b[2].startswith("face:"):
+                return False
+        return not (a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth)
+    sc = [e for e in sc if sharp(e)]
     by_name = {f["name"]: f for f in prefix["features"]}
     design_id = {f.fid: by_name[f.name]["id"] for f in feats if f.name in by_name}
     sketches = {f["id"]: f for f in prefix["features"] if f.get("type") == "sketch"}
@@ -343,7 +409,7 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
         sk = sketches.get(f.get("sketch")) if isinstance(f.get("sketch"), int) else None
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
-    blends = {f["id"]: f["edge_names"] for f in prefix["features"] if f.get("type") == "fillet"}
+    blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
     extra = list(itertools.islice((candidate for edges, _maps in out
                                   for candidate in _inherited_edge_sets(fillet, design_id, sc, records, edges)), 8))

@@ -52,8 +52,12 @@ pub struct Tree {
 }
 
 fn attrs(tag: &str) -> HashMap<String, String> {
-    let re = Regex::new(r#"(\w+)="([^"]*)""#).unwrap();
-    re.captures_iter(tag).map(|c| (c[1].to_string(), unescape(&c[2]))).collect()
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    re.captures_iter(tag).map(|c| {
+        let value = c.get(2).or_else(|| c.get(3)).unwrap().as_str();
+        (c[1].to_string(), unescape(value))
+    }).collect()
 }
 
 /// The assembly's component tree, or None when the file has none.
@@ -64,6 +68,7 @@ pub fn tree(sw: &SwFile) -> Option<Tree> {
 pub fn parse_tree(xml: &str) -> Option<Tree> {
     let files: HashMap<String, HashMap<String, String>> = Regex::new(r"<swFile\b[^>]*>").unwrap().find_iter(xml).map(|m| attrs(m.as_str())).filter_map(|a| Some((a.get("id")?.clone(), a))).collect();
     let mut models = HashMap::new();
+    let mut model_order = Vec::new();
     let model_re = Regex::new(r"(?s)<swModel\b([^>]*?)(/>|>(.*?)</swModel>)").unwrap();
     let ref_re = Regex::new(r"<swReference\b[^>]*>").unwrap();
     for m in model_re.captures_iter(xml) {
@@ -74,14 +79,18 @@ pub fn parse_tree(xml: &str) -> Option<Tree> {
                 .find_iter(body.as_str())
                 .map(|r| {
                     let r = attrs(r.as_str());
-                    let t: Vec<f64> = r.get("swTransform").map_or(vec![], |s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect());
+                    // Keep an invalid transform distinct from an absent (identity) one.
+                    let t: Vec<f64> = r.get("swTransform").map_or_else(Vec::new, |s| {
+                        s.split_whitespace().map(str::parse).collect::<Result<Vec<_>, _>>()
+                            .ok().filter(|t| t.len() == 16).unwrap_or_else(|| vec![f64::NAN])
+                    });
                     Instance {
                         name: r.get("swName").cloned().unwrap_or_default(),
                         number: r.get("swReferenceNumber").and_then(|n| n.parse().ok()).unwrap_or(0),
                         model: r.get("swModelRef").cloned().unwrap_or_default(),
                         suppressed: r.get("swSuppressed").map(String::as_str) == Some("YES"),
                         hidden: r.get("swHidden").map(String::as_str) == Some("YES"),
-                        transform: if t.len() == 16 { t } else { vec![] },
+                        transform: t,
                     }
                 })
                 .collect()
@@ -94,6 +103,9 @@ pub fn parse_tree(xml: &str) -> Option<Tree> {
             doc_type: f.and_then(|f| f.get("swDocType")).cloned().unwrap_or_default(),
             instances,
         };
+        if !models.contains_key(&md.id) {
+            model_order.push(md.id.clone());
+        }
         models.insert(md.id.clone(), md);
     }
     // the root: the most recent configuration's model, else the one nobody places
@@ -104,8 +116,8 @@ pub fn parse_tree(xml: &str) -> Option<Tree> {
         .or_else(|| confs.iter().find(|c| c.get("swModelRef").is_some_and(|m| models.contains_key(m))))
         .and_then(|c| c.get("swModelRef").cloned())
         .or_else(|| {
-            let used: Vec<&String> = models.values().flat_map(|m| m.instances.iter().map(|i| &i.model)).collect();
-            models.keys().find(|k| !used.contains(k)).cloned()
+            let used: HashSet<&String> = models.values().flat_map(|m| m.instances.iter().map(|i| &i.model)).collect();
+            model_order.iter().find(|k| !used.contains(k)).or_else(|| model_order.first()).cloned()
         })?;
     Some(Tree { models, root })
 }
@@ -184,12 +196,24 @@ fn stem(path: &str) -> String {
 /// SolidWorks' transform as SolidCraft's occurrence transform (mm), made orthonormal where the
 /// stored numbers carry noise; None when it isn't a placement (a scale or a mirror).
 pub fn placement(t: &[f64]) -> Option<Value> {
-    if t.len() != 16 {
+    if t.is_empty() {
         return Some(json!([[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]));
     }
+    if t.len() != 16 || t.iter().any(|v| !v.is_finite()) || t[12..15].iter().any(|v| v.abs() > 1e6) {
+        return None;
+    }
     let col = |c: usize| [t[4 * c], t[4 * c + 1], t[4 * c + 2]];
+    let ax = [col(0), col(1), col(2)];
+    // Correct small numerical drift only. Reflections and scales cannot be
+    // represented by an occurrence rotation.
+    if ax.iter().any(|&v| (dot(v, v) - 1.0).abs() > 1e-4)
+        || [(0, 1), (0, 2), (1, 2)].iter().any(|&(i, j)| dot(ax[i], ax[j]).abs() > 1e-4)
+        || dot(cross(ax[0], ax[1]), ax[2]) <= 0.0
+    {
+        return None;
+    }
     let norm = |v: [f64; 3]| {
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let n = dot(v, v).sqrt();
         (n > 0.0).then(|| v.map(|x| x / n))
     };
     let x = norm(col(0))?;
@@ -197,11 +221,6 @@ pub fn placement(t: &[f64]) -> Option<Value> {
     let d = x[0] * y0[0] + x[1] * y0[1] + x[2] * y0[2];
     let y = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]])?;
     let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-    // the stored z must be the right-handed one: a mirror is not a placement
-    let z0 = col(2);
-    if z[0] * z0[0] + z[1] * z0[1] + z[2] * z0[2] < 0.9 || t[12..15].iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
-        return None;
-    }
     Some(json!([[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [t[12] * 1000.0, t[13] * 1000.0, t[14] * 1000.0, 1.0]]))
 }
 
@@ -286,6 +305,10 @@ pub fn convert_assembly(sw: &SwFile, name: &str, open: &mut dyn FnMut(&str) -> O
                 rep.item("degraded", "Instances without a definition", &md.name, &format!("{}<{}>", inst.name, inst.number), "missing_definition");
                 continue;
             };
+            let Some(m) = placement(&inst.transform) else {
+                rep.item("degraded", "Instances not placed", &md.name, &format!("{}<{}>: the transform is not a placement", inst.name, inst.number), "not_placed");
+                continue;
+            };
             let cid = match comp_of.get(&inst.model) {
                 Some(&c) => c,
                 None => {
@@ -343,10 +366,6 @@ pub fn convert_assembly(sw: &SwFile, name: &str, open: &mut dyn FnMut(&str) -> O
                     components.push(c);
                     cid
                 }
-            };
-            let Some(m) = placement(&inst.transform) else {
-                rep.item("degraded", "Instances not placed", &md.name, &format!("{}<{}>: the transform is not a placement", inst.name, inst.number), "not_placed");
-                continue;
             };
             let oid = nid();
             occurrences.push(json!({"id": oid, "component": cid, "parent": comp, "name": format!("{}:{}", inst.name, inst.number), "transform": m, "grounded": comp == 0}));
@@ -1840,8 +1859,55 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{lookup_paths, outer_centre, saved_path_ends, split_missing};
+    use super::{lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing};
     use serde_json::json;
+
+    #[test]
+    fn assembly_root_uses_document_order() {
+        let models = r#"<swModel id="child"/><swModel id="first"><swReference swModelRef="child"/></swModel><swModel id="second"/>"#;
+        let root = |s: &str| parse_tree(&format!("<root>{s}</root>")).unwrap().root;
+        assert_eq!(root(models), "first");
+        let configs = r#"<swConfiguration swModelRef="missing" swMostRecentConfiguration="YES"/><swConfiguration swModelRef="first"/><swConfiguration swModelRef="second"/>"#;
+        assert_eq!(root(&format!("{models}{configs}")), "first");
+        assert_eq!(root(&format!(r#"{models}{configs}<swConfiguration swModelRef="second" swMostRecentConfiguration="YES"/>"#)), "second");
+        let cycle = r#"<swModel id="a"><swReference swModelRef="b"/></swModel><swModel id="b"><swReference swModelRef="a"/></swModel>"#;
+        assert_eq!(root(cycle), "a");
+        assert_eq!(root("<swModel id='a'/><swModel id='b'/><swConfiguration swModelRef = 'b'/>"), "b");
+    }
+
+    #[test]
+    fn invalid_instance_data_does_not_become_a_placement() {
+        let xml = r#"<root><swModel id="root">
+            <swReference swModelRef="child" swReferenceNumber="bad" swTransform="1 bad"/>
+            <swReference swModelRef="child" swReferenceNumber="9223372036854775808"/>
+            <swReference swModelRef="child" swReferenceNumber="-12"/>
+            </swModel><swModel id="child"/></root>"#;
+        let tree = parse_tree(xml).unwrap();
+        let refs = &tree.models["root"].instances;
+        assert_eq!(refs.iter().map(|r| r.number).collect::<Vec<_>>(), vec![0, 0, -12]);
+        assert!(placement(&refs[0].transform).is_none());
+        assert!(placement(&refs[1].transform).is_some());
+    }
+
+    #[test]
+    fn placement_rejects_reflections_scales_and_nonfinite_values() {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        for (index, value) in [(0, 2.0), (10, -1.0), (3, f64::NAN), (12, f64::INFINITY), (14, 1e7)] {
+            let mut t = identity;
+            t[index] = value;
+            assert!(placement(&t).is_none());
+        }
+        assert!(placement(&[1.0]).is_none());
+        let mut t = identity;
+        (t[0], t[1], t[4], t[5]) = (0.0, 1.000001, -1.0, 0.0);
+        t[12..15].copy_from_slice(&[0.1, -0.2, 0.3]);
+        assert_eq!(placement(&t).unwrap(), json!([[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, -200.0, 300.0, 1.0]]));
+    }
 
     #[test]
     fn a_part_saved_elsewhere_is_looked_for_by_its_path_ends() {

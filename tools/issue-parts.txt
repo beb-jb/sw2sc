@@ -1,8 +1,0 @@
-# Public issue fixtures. Resolve these names against the directory containing the supplied files.
-ampoule.SLDPRT
-t02.SLDPRT
-t03.SLDPRT
-t04.SLDPRT
-t06.SLDPRT
-t09v2.SLDPRT
-t11.SLDPRT

@@ -2964,7 +2964,7 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     }
 }
 
-/// Curve-handle tags for a file whose numbering has drifted before its first sketch (NIST FTC 06),
+/// Curve-handle tags for a file whose numbering has drifted before its first sketch,
 /// as `_handle_tags_file`: only where no handle tag in any point's list is one the numbering
 /// gives a curve class, those tags take the curve classes in the order the stream brings them in.
 pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) -> Tags {

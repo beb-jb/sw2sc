@@ -14,17 +14,9 @@ from sw2sc import features, solidcraft  # noqa: E402
 from sw2sc.swfile import SwFile  # noqa: E402
 from feature_check import evaluate, same  # noqa: E402
 
+if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
+    sys.exit("Pass the explicit path to a SolidWorks part file.")
 p = sys.argv[1]
-if not os.path.isfile(p):  # a part name: look in the sample sets
-    import glob
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    roots = [os.path.join(root, "samples"), os.path.join(root, "Solidworks Example Grabcad"),
-             os.path.join(root, "out", "vault-grabcad")]
-    roots += [r for r in os.environ.get("SW2SC_SAMPLE_ROOTS", "").split(os.pathsep) if r]
-    hits = [h for r in roots for h in glob.glob(os.path.join(r, "**", p + ".SLDPRT"), recursive=True)]
-    if not hits:
-        sys.exit("Sample not found. Pass a file path or set SW2SC_SAMPLE_ROOTS.")
-    p = hits[0]
 feats = features.read(SwFile(p))
 for f in feats:
     if f.kind == "sketch":

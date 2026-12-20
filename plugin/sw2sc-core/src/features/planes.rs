@@ -312,8 +312,7 @@ pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
     // the record's own axes: where its z points into the part its y is the other way from y2,
     // and some files' sketches are drawn in it: a second candidate, the rebuild check chooses
     if dot(&y, &y2) < 0.0 {
-        // and the first turned half round in its plane (NIST CTC 03's Sketch3 on a side face is
-        // drawn so: x the other way, its normal the face's)
+        // Also try the frame turned half a turn about the face normal.
         let turned = ([x.map(|c| -c), y2.map(|c| -c), n], origin);
         return Some(Got::Many(vec![first, ([x, y, cross(&x, &y)], origin), turned]));
     }

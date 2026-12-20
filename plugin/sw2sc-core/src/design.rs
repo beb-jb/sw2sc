@@ -3600,8 +3600,8 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
 }
 
 /// A boss whose length parameters carry opposing signed depths reaches its
-/// per-side depth each way about the sketch plane (ampoule's pins, y +/-10 mm from D1 +10 and
-/// D2 -10). SolidCraft's symmetric extent is the total distance, so the summed span is tried
+/// per-side depth each way about the sketch plane. SolidCraft's symmetric extent is the total
+/// distance, so the summed span is tried
 /// alongside the plain ones - only when the sides are equal, which a symmetric extent can
 /// represent. Unequal sides use distance2. Cuts carry the flag too, but the writer currently
 /// applies it to bosses. Mirrors sw2sc/design.py::_both_ways_spans.

@@ -298,56 +298,79 @@ def past_deadline() -> bool:
     return time.time() > _deadline[0]
 
 
+def _eval_from(d: dict) -> dict:
+    """Read the same aggregate measurements as Rust's eval_from."""
+    t = d.get("total") or {}
+    bodies = d.get("bodies") or []
+    boxes = [bd.get("bbox") for bd in bodies if bd.get("bbox")]
+    lo = [min(bx["min"][k] for bx in boxes) for k in range(3)] if boxes else None
+    hi = [max(bx["max"][k] for bx in boxes) for k in range(3)] if boxes else None
+    errors = [step.get("error") for step in d.get("timeline", []) if step.get("error")]
+    centres = [bd for bd in bodies if bd.get("center_of_mass") is not None and len(bd["center_of_mass"]) == 3]
+    weighed = [bd for bd in centres if (bd.get("volume_mm3") or 0) > 0]
+    volume = sum(bd["volume_mm3"] for bd in weighed)
+    com = ([sum(bd["center_of_mass"][k] * bd["volume_mm3"] for bd in weighed) / volume for k in range(3)]
+           if volume else centres[0]["center_of_mass"] if centres else None)
+    return {"volume": t.get("volume_mm3"), "area": t.get("area_mm2"), "lo": lo, "hi": hi, "errors": errors,
+            "com": com, "bodies": [bd["name"] for bd in bodies if isinstance(bd.get("name"), str)]}
+
+
 def evaluate(cli: str, path: str) -> dict | None:
-    # past a rebuild's budget nothing more is evaluated: the loops still running in the search
-    # then end at once (they evaluated every remaining option before, for minutes)
+    # A rebuild's deadline also applies to evaluations made after the search stops.
     if past_deadline():
         return None
     try:
         r = subprocess.run([cli, "eval", path], capture_output=True, timeout=180)
         d = json.loads(r.stdout.decode("utf-8", "replace"))
-    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return _eval_from(d)
+    except (subprocess.TimeoutExpired, ValueError, OSError, KeyError, TypeError):
         return None
-    t = d.get("total") or {}
-    boxes = [bd.get("bbox") for bd in d.get("bodies", []) if bd.get("bbox")]
-    lo = [min(bx["min"][k] for bx in boxes) for k in range(3)] if boxes else None
-    hi = [max(bx["max"][k] for bx in boxes) for k in range(3)] if boxes else None
-    errors = [s.get("error") for s in d.get("timeline", []) if s.get("error")]
-    coms = [bd.get("center_of_mass") for bd in d.get("bodies", []) if bd.get("center_of_mass")]
-    return {"volume": t.get("volume_mm3"), "area": t.get("area_mm2"), "lo": lo, "hi": hi, "errors": errors,
-            "com": coms[0] if coms else None,
-            "bodies": [bd.get("name") for bd in d.get("bodies", []) if bd.get("name")]}
 
 
 def same(a: dict | None, b: dict | None) -> bool:
-    if not a or not b or a["errors"] or not a["area"] or not b["area"]:
+    if not a or not b or a.get("errors") or not a.get("area") or not b.get("area"):
         return False
     close = lambda x, y: abs(x - y) <= REL * max(abs(x), abs(y), 1.0)  # noqa: E731
-    # a body imported as open faces has no volume (the kernel answers 0/-0): then area and box
-    # say it all -- but only when neither side has a volume; one solid against one open shell is a miss
-    if a["volume"] or b["volume"]:
-        if not (a["volume"] and b["volume"] and close(a["volume"], b["volume"])):
-            return False
+    # A solid and an open shell cannot match. Two open shells can be compared
+    # by area, bounds and the final position-sensitive face check.
+    av, bv = a.get("volume"), b.get("volume")
+    if bool(av) != bool(bv) or (av and not close(av, bv)):
+        return False
     if not close(a["area"], b["area"]):
         return False
-    if a["lo"] and b["lo"]:
+    if a.get("lo") and a.get("hi") and b.get("lo") and b.get("hi"):
         size = max(max(h - lo for lo, h in zip(b["lo"], b["hi"])), 1.0)
         if not all(abs(x - y) <= REL * size for x, y in zip(a["lo"] + a["hi"], b["lo"] + b["hi"])):
             return False
-        # A single body's centroid distinguishes equal-volume cuts on opposite sides.
         ac, bc = a.get("com"), b.get("com")
-        if len(a.get("bodies") or []) == len(b.get("bodies") or []) == 1 and ac and bc:
-            if not all(abs(x - y) <= REL * size for x, y in zip(ac, bc)):
-                return False
-        return True
+        if bv and ac and bc and not all(abs(x - y) <= REL * size for x, y in zip(ac, bc)):
+            return False
     return True
 
 
-def geometry_key(r: dict) -> tuple:
-    """Position-sensitive search deduplication for evaluated solids."""
-    coords = (r.get("lo") or []) + (r.get("hi") or []) + (r.get("com") or [])
-    return (round(r.get("volume") or 0.0, 6), round(r.get("area") or 0.0, 6),
-            tuple(round(v, 6) for v in coords))
+class _GeometryKey:
+    """Search equivalence using the same bounds and centroid tolerance as Rust."""
+    def __init__(self, r):
+        self.volume = round(r.get("volume") or 0.0, 6)
+        self.area = round(r.get("area") or 0.0, 6)
+        self.bounds = tuple(round(x, 6) for x in (r.get("lo") or []) + (r.get("hi") or []))
+        self.com = r.get("com")
+        size = max((h - lo for lo, h in zip(r.get("lo") or [], r.get("hi") or [])), default=1.0)
+        self.tol = REL * max(size, 1.0)
+
+    def same_but_mass(self, other):
+        return (self.volume, self.area, self.bounds) == (other.volume, other.area, other.bounds)
+
+    def __eq__(self, other):
+        if not isinstance(other, _GeometryKey) or not self.same_but_mass(other):
+            return False
+        if self.com is None or other.com is None:
+            return self.com is None and other.com is None
+        return all(abs(a - b) <= max(self.tol, other.tol) for a, b in zip(self.com, other.com))
+
+
+def geometry_key(r: dict) -> _GeometryKey:
+    return _GeometryKey(r)
 
 
 def _raw_eval(cli: str, path: str, script: str | None = None) -> dict | None:
@@ -953,7 +976,13 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     # Pending designs normally retain later sketches for dimension reporting.
     # Those sketches can fail to solve and prevent evaluation of this prefix.
     end = next((i + 1 for i, f in enumerate(feats) if f.name == upto), len(feats))
-    d = features.design(name, feats[:end], choices, planes, constraints, picked, upto)
+    prefix = feats[:end]
+    # Sheet rules can be recorded after the feature they govern.
+    if any(f.kind.startswith("sheet") or f.kind == "thicken" for f in prefix):
+        rule = next((f for f in feats if f.kind == "sheetrule"), None)
+        if rule and rule not in prefix:
+            prefix = [*prefix, rule]
+    d = features.design(name, prefix, choices, planes, constraints, picked, upto)
     d.pop("pending", None)
     return d, _evaluate_design(cli, d, tmp)
 
@@ -1031,6 +1060,76 @@ def _hole_point_sets(sk):
     return [s for i, s in enumerate(candidates) if s and s not in candidates[:i]]
 
 
+def _record_sources(f, built):
+    """Return a recorded source list only when all its features are in the prefix."""
+    sources = getattr(f, "sources", None) or []
+    names = {g.name for g in built}
+    return tuple(sources) if sources and all(s in names for s in sources) else None
+
+
+def _pattern_targets(f, built):
+    solid = [g for g in built if g.kind in ("boss", "cut", "hole", "fillet", "chamfer")]
+    last_boss = max((i for i, g in enumerate(solid) if g.kind == "boss"), default=0)
+    sets = [[g.name for g in solid[-1:]], [g.name for g in solid[last_boss + 1:]],
+            [g.name for g in solid[last_boss:]]]
+    targets = [tuple(s) for i, s in enumerate(sets) if s and s not in sets[:i]]
+    after = [g.name for g in solid[last_boss + 1:] if g.kind in ("cut", "hole")]
+    more = [(name,) for name in reversed(after[-4:])]
+    if len(after) > 1:
+        more.append(tuple(after))
+    for s in more:
+        if s not in targets:
+            targets.append(s)
+    if built and built[-1].kind == "mirror" and targets:
+        targets.insert(0, targets[0] + (built[-1].name,))
+    sources = _record_sources(f, built)
+    if sources:
+        mirrors = [g for g in built if g.kind == "mirror" and g.name in sources]
+        expanded = tuple(g.name for g in built if g.name in sources or any(
+            g.name in (getattr(m, "sources", None) or []) for m in mirrors))
+        targets = [s for s in targets if s != sources and s != expanded]
+        targets = ([expanded] if expanded != sources else []) + [sources] + targets
+    return targets
+
+
+def _mirror_targets(f, built):
+    solid = [g for g in built if g.kind in ("boss", "cut", "hole", "fillet", "chamfer")]
+    last_boss = max((i for i, g in enumerate(solid) if g.kind == "boss"), default=0)
+    sets = [[g.name for g in solid[last_boss + 1:]], [g.name for g in solid[1:]],
+            [g.name for g in solid[-1:]]]
+    targets = [tuple(s) for i, s in enumerate(sets) if s and s not in sets[:i]] + ["body"]
+    sources = _record_sources(f, built)
+    if sources:
+        targets = [sources] + [s for s in targets if s != sources]
+    return targets
+
+
+def _pattern_skips(pattern):
+    """Normalize saved zero-based copy indices, with no second direction as zero."""
+    out = []
+    for pair in pattern.get("skip") or []:
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            continue
+        i, j = pair[:2]
+        if type(i) is not int or type(j) is not int or i < 0:
+            continue
+        j = max(0, j)
+        if i + j > 0:
+            out.append((i, j))
+    return out
+
+
+def _pattern_variants(pats, pattern):
+    skips = _pattern_skips(pattern)
+    if pattern["kind"] == "linear":
+        n1, n2 = int(pattern["count1"]), max(1, int(pattern.get("count2") or 1))
+        omit = [[[0, a, b]] for a, b in skips if a < n1 and b < n2]
+        return [dict(p, skip=omit) for p in pats] if omit else pats
+    omit = [[[0, a, 0]] for a, _ in skips if a < int(pattern["count1"])]
+    # Try recorded omissions before exhausting the bounded circular-axis search.
+    return [dict(p, skip=omit) for p in pats] + pats if omit else pats
+
+
 def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None):
     """Complete designs, built feature by feature: an extrude takes each direction that changes
     the solid built so far (a boss adds to it, a cut takes from it; a way that does nothing or
@@ -1038,8 +1137,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     sides for a one-sided chamfer). Revolves keep the choice in `choices`."""
     from . import fillets
     import math as _m
+    sheet_ops = ("sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken")
     order = [f for f in feats if f.kind in ("boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split",
-                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody")]
+                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", *sheet_ops)]
     # a scale changes the solid's size and place: before it, neither the volume bounds nor the
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
@@ -1079,8 +1179,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     adds, takes = [], []
     for i in range(len(order) + 1):
         rest = order[i:]
-        a = [most(f) for f in rest if f.kind in ("boss", "revolve") or getattr(f, "alt_kind", None) == "boss"]
-        t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole") or getattr(f, "alt_kind", None) == "cut"]
+        a = [most(f) for f in rest if f.kind in ("boss", "revolve", *sheet_ops) or getattr(f, "alt_kind", None) == "boss"]
+        t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole", *sheet_ops) or getattr(f, "alt_kind", None) == "cut"]
         adds.append(None if any(x is None for x in a) else sum(a))
         takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split", "surfcut", "deletebody") for f in rest) else sum(t))
 
@@ -1102,12 +1202,12 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     # whether a cut is still to come after step i: material outside the part's box can still go
     # a split still to come may throw away a piece: the build before it can reach past the part
     split_after = [any(x.kind in ("split", "surfcut", "deletebody") for x in feats[feats.index(f) + 1:]) for f in order]
-    cut_after = [any(x.kind in ("cut", "hole", "revcut", "sweepcut", "split", "surfcut", "deletebody") or getattr(x, "alt_kind", None) == "cut"
+    cut_after = [any(x.kind in ("cut", "hole", "revcut", "sweepcut", "split", "surfcut", "deletebody", *sheet_ops) or getattr(x, "alt_kind", None) == "cut"
                      for x in feats[feats.index(f) + 1:]) for f in order]
 
     # whether anything still to come after step i can add material (and so grow the solid's box):
     # cuts, holes, fillets, chamfers and shells never reach past the solid they work on
-    add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import")
+    add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
     def ok(r, i):
@@ -1135,7 +1235,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return False
         return True
 
-    def step(i, choices, picked, vol):
+    def step(i, choices, picked, vol, planes):
+        def advance(c, p, v, next_planes=None):
+            yield from step(i + 1, c, p, v, planes if next_planes is None else next_planes)
+
         if __import__("time").time() > _deadline[0]:
             return
         if progress is not None:
@@ -1148,7 +1251,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         f = order[i]
         if f.kind in ("boss", "cut"):
             seen = []
-            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep") for x in order[:i]) and \
+            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", *sheet_ops) for x in order[:i]) and \
                 not any(x.kind == "import" for x in feats[:feats.index(f)])
             ops = _extrude_ops(f, first)
             if getattr(f, "from_face", False):
@@ -1179,9 +1282,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                             if key in seen:
                                 continue
                             seen.append(key)
-                            yield from step(i + 1, c2, p2, r["volume"])
+                            yield from advance(c2, p2, r["volume"])
                 if not seen and unchanged is not None:
-                    yield from step(i + 1, *unchanged)
+                    yield from advance(*unchanged)
                 return
             # no depth in the file: through all, or up to a flat face of the body so far
             tos = [None]
@@ -1258,6 +1361,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
             flips = [False, True] if f.kind == "cut" and not first and not getattr(f, "thin_mm", None) else [False]
             unchanged = None
+            mirrored = []
             for opt, op, to, off, side, sp, st, dr, fl, outer in ((o, p, t, off, sd, s_, s2, d2, fs, outer) for fs in flips for sd in sides for t in tos
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o in (("symmetric",) if f.mid_plane else ("positive", "negative", "symmetric"))
@@ -1291,22 +1395,79 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if not ok(r, i):
                     continue
                 if vol is not None and _extrude_unchanged(vol, r["volume"], f.kind, op):
-                    if unchanged is None and _can_keep_unchanged_extrude(f.kind, op):
+                    if unchanged is None and not fl and _can_keep_unchanged_extrude(f.kind, op):
                         unchanged = (c2, p_to, r["volume"])
                     continue
                 if not reachable(r, i):
                     continue
                 key = geometry_key(r)
                 if key in seen:
-                    continue      # the same solid another way (a through-all cut): one is enough
+                    continue
+                # Try a reflected placement after candidates with distinct bounds or volume.
+                if any(k.same_but_mass(key) for k in seen):
+                    mirrored.append((c2, p_to, r["volume"], key))
+                    continue
                 seen.append(key)
-                yield from step(i + 1, c2, p_to, r["volume"])
+                yield from advance(c2, p_to, r["volume"])
+            for c2, p_to, v, key in mirrored:
+                if __import__("time").time() > _deadline[0]:
+                    return
+                if key not in seen:
+                    seen.append(key)
+                    yield from advance(c2, p_to, v)
             # no way of it changes the solid (a boss inside one before it, from the same sketch): it
             # adds nothing, and the rest goes on from the solid as it was
             if not seen and unchanged is not None:
-                yield from step(i + 1, *unchanged)
+                yield from advance(*unchanged)
             if not seen and unchanged is None:
                 stop(f.name, "every direction or operation of the extrude failed, or was pruned")
+            return
+        if f.kind in sheet_ops:
+            import itertools
+            from . import sheetsearch
+
+            at = next(k for k, g in enumerate(feats) if g is f)
+            before = feats[:at]
+            rule = next((g for g in feats if g.kind == "sheetrule"), None)
+            if rule and not any(g is rule for g in before):
+                before = [*before, rule]
+            prefix = features.design(name, before, choices, planes, constraints, picked)
+            if prefix.pop("pending", None):
+                return
+
+            def evaluate_sheet(delta):
+                if delta is None:
+                    return _evaluate_design(cli, prefix, tmp)
+                p = dict(picked, **delta)
+                return _prefix(name, feats, choices, planes, constraints, p, f.name, cli, tmp)[1]
+
+            proposals = sheetsearch.candidates(f, feats, prefix, planes, cli, tmp, evaluate_sheet, ref, picked.get(""))
+            limit = 128 if f.kind == "sheetedge" else 64 if f.kind in ("sheetfold", "sheetbase") else 40
+            seen, tries = [], []
+            for delta, plane_delta in itertools.islice(proposals, limit):
+                if past_deadline():
+                    return
+                p2 = dict(picked, **delta)
+                pl2 = dict(planes or {}, **plane_delta)
+                _d, r = _prefix(name, feats, choices, pl2, constraints, p2, f.name, cli, tmp)
+                if not ok(r, i) or not reachable(r, i):
+                    continue
+                key = geometry_key(r)
+                if key in seen:
+                    continue
+                seen.append(key)
+                # Prefer candidates whose box shares more sides with the reference. The
+                # remaining candidates stay available for later features and final verification.
+                sides = 0
+                if ref and ref.get("lo") and r.get("lo"):
+                    tol = REL * max(1.0, max(h - l for l, h in zip(ref["lo"], ref["hi"])))
+                    sides = sum(abs(a - b) <= tol for side in ("lo", "hi") for a, b in zip(r[side], ref[side]))
+                tries.append((sides, p2, pl2, r["volume"]))
+                if f.kind not in ("sheetbase", "sheetfold", "sheetedge", "sheetconvert"):
+                    yield from advance(choices, p2, r["volume"], pl2)
+            if f.kind in ("sheetbase", "sheetfold", "sheetedge", "sheetconvert"):
+                for _sides, p2, pl2, volume in sorted(tries, key=lambda x: -x[0]):
+                    yield from advance(choices, p2, volume, pl2)
             return
         if f.kind in ("revolve", "revcut"):
             # the sketch, axis and angle come from the feature and its sketch; the outer search
@@ -1314,7 +1475,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             _d, r = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
             if not ok(r, i) or not reachable(r, i):
                 return
-            yield from step(i + 1, choices, picked, r["volume"])
+            yield from advance(choices, picked, r["volume"])
             return
         if f.kind == "shell":
             # open at each flat face of the body so far (those fitting the face SolidWorks names first)
@@ -1339,7 +1500,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, res["volume"])
+                yield from advance(choices, p2, res["volume"])
             return
         if f.kind in ("draft", "moveface"):
             # The selected faces of the independently rebuilt prefix.
@@ -1362,7 +1523,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, res["volume"])
+                yield from advance(choices, p2, res["volume"])
             return
         if f.kind in ("sweep", "sweepcut"):
             seen = []
@@ -1375,7 +1536,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, res["volume"])
+                yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "scale":
             # about the origin, the centre of mass or the middle of the box of the solid so far
@@ -1395,7 +1556,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, res["volume"])
+                yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "rib":
             # which side of its free edge the wall fills, and whether the ends run on to the body
@@ -1409,7 +1570,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, res["volume"])
+                yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "dome":
             # on a flat face that is a whole disc (its area that of the circle through its edge)
@@ -1435,14 +1596,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     if key in seen:
                         continue
                     seen.append(key)
-                    yield from step(i + 1, choices, p2, res["volume"])
+                    yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "pattern":
             from . import fillets as _fl
-            solid = [x for x in order[:i] if x.kind in ("boss", "cut", "hole", "fillet", "chamfer")]
-            last_boss = max((k for k, x in enumerate(solid) if x.kind == "boss"), default=0)
-            sets = [[x.name for x in solid[-1:]], [x.name for x in solid[last_boss + 1:]], [x.name for x in solid[last_boss:]]]
-            whats = [tuple(s) for k, s in enumerate(sets) if s and s not in sets[:k]]
+            whats = _pattern_targets(f, order[:i])
             pt = f.pattern
             pats = []
             if pt["kind"] == "linear":
@@ -1471,6 +1629,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                               "count": repr(n), "angle": f"{tot:g} deg"}
                         if pc not in pats:
                             pats.append(pc)
+            pats = _pattern_variants(pats, pt)
             # every way first, then the ways that change the solid most: a direction that puts
             # copies off the part changes it less (FTC 09's LPattern1: 2 of its 4 holes)
             seen, ways = [], []
@@ -1486,7 +1645,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     seen.append(key)
                     ways.append((abs(r["volume"] - vol) if vol is not None and r["volume"] is not None else 0.0, p2, r["volume"]))
             for _change, p2, v in sorted(ways, key=lambda w: -w[0]):
-                yield from step(i + 1, choices, p2, v)
+                yield from advance(choices, p2, v)
             return
         if f.kind == "thread":
             # on a cylinder of the body so far about its size (the major diameter outside, about
@@ -1514,17 +1673,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     if key in seen:
                         continue
                     seen.append(key)
-                    yield from step(i + 1, choices, p2, r["volume"])
+                    yield from advance(choices, p2, r["volume"])
             return
         if f.kind == "mirror":
             # the body so far mirrored about each plane it may be, and joined
             seen = []
             # what it mirrors: the cuts since the last boss, every feature after the first, the
             # feature before it, or the whole body (SolidWorks' list of features isn't read yet)
-            solid = [x for x in order[:i] if x.kind in ("boss", "cut", "hole", "fillet", "chamfer")]
-            last_boss = max((k for k, x in enumerate(solid) if x.kind == "boss"), default=0)
-            sets = [[x.name for x in solid[last_boss + 1:]], [x.name for x in solid[1:]], [x.name for x in solid[-1:]]]
-            whats = [tuple(s) for k, s in enumerate(sets) if s and s not in sets[:k]] + ["body"]
+            whats = _mirror_targets(f, order[:i])
             mirror_choices = [(pl, w) for w in whats
                               for pl in _mirror_planes(f, feats, choices, planes, constraints, picked, name, cli, tmp)]
             for plane, what in mirror_choices:
@@ -1536,7 +1692,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, r["volume"])
+                yield from advance(choices, p2, r["volume"])
             return
         if f.kind == "split":
             # each tool it may be (the planes its record names, else each straight line of its
@@ -1560,14 +1716,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     if key in seen:
                         continue
                     seen.append(key)
-                    yield from step(i + 1, choices, p2, r["volume"])
+                    yield from advance(choices, p2, r["volume"])
             return
         if f.kind == "surfcut":
             # the splits are deterministic (one per sheet); the pieces all stay for the delete
             _d, r = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
             if not ok(r, i) or not reachable(r, i):
                 return
-            yield from step(i + 1, choices, picked, r["volume"])
+            yield from advance(choices, picked, r["volume"])
             return
         if f.kind == "deletebody":
             # which body or bodies it removed: the split-off pieces (one cut can leave several),
@@ -1588,7 +1744,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, r["volume"])
+                yield from advance(choices, p2, r["volume"])
             return
         if f.kind == "hole":
             # blind (its depth) or through all, drilled one way or the other: the ways that cut
@@ -1612,7 +1768,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue
                 seen.append(key)
-                yield from step(i + 1, choices, p2, r["volume"])
+                yield from advance(choices, p2, r["volume"])
             return
         d = features.design(name, feats, choices, planes, constraints, picked)
         if d.pop("pending", None) != f.name:
@@ -1624,9 +1780,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i) or not reachable(r, i):
                     continue
-                yield from step(i + 1, choices, p2, r["volume"])
+                yield from advance(choices, p2, r["volume"])
 
-    yield from step(0, choices, {}, None)
+    yield from step(0, choices, {}, None, planes)
 
 
 def _with_fillets(name, feats, choices, planes, constraints, cli, tmp, picked):

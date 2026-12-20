@@ -18,7 +18,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 
-from . import archive
+from . import archive, sheetread
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -27,7 +27,7 @@ _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
 def feature_stream(sw) -> str | None:
     """The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the
     part's only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries
-    another number: `Config-228` in a user's part from an issue). With several and no Config-0,
+    another number). With several and no Config-0,
     which one is the tree isn't known here: None."""
     if STREAM in sw.streams:
         return STREAM
@@ -39,6 +39,13 @@ REVOLVE = "moRevolution_c"
 REVCUT = "moRevCut_c"
 FILLET = "Fillet_c"
 CHAMFER = "Chamfer_c"
+SHEET_FLAT = {"moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c"}
+
+
+def _is_flat_pattern_sketch(previous):
+    """A flat-pattern record owns the sketches that follow it until the next feature."""
+    last = next((f for f in reversed(previous) if f.cls != SKETCH), None)
+    return last is not None and last.cls in SHEET_FLAT
 
 
 def _variable_edge_refs(b, recs, start, end, own, fids, count):
@@ -205,6 +212,8 @@ _HOLE_PARAMS = {"Hole Dia.": "diameter", "Thru Hole Dia.": "diameter", "Tap Dril
                 # names some files use (older Hole Wizard data, Portuguese files' holes)
                 "Diameter": "diameter", "Depth": "depth", "C-Bore Diameter": "cb_diameter", "C-Bore Depth": "cb_depth",
                 "C-Sink Diameter": "cs_diameter", "C-Sink Angle": "cs_angle",
+                "Bohrerdurchmesser": "diameter", "Bohrungstiefe": "depth",
+                "Senkdurchmesser": "cs_diameter", "Senkwinkel": "cs_angle", "Spitzenwinkel": "tip_angle",
                 # Polish
                 "Średnica otworu gwintowanego na wylot": "diameter", "Głębokość otworu gwintowanego na wylot": "depth",
                 # French
@@ -249,15 +258,20 @@ class Sketch:
     lines: list = field(default_factory=list)         # (point id, point id)
     spatial_lines: list = field(default_factory=list)  # (curve id, model-space start, end), metres
     construction: set = field(default_factory=set)    # indices into lines of construction lines
+    arc_construction: set = field(default_factory=set)  # indices of arcs flagged by segment records
     construction_arcs: set = field(default_factory=set)    # indices into arcs retained as references
     construction_circles: set = field(default_factory=set) # indices into circles retained as references
     alt_centres: dict = field(default_factory=dict)   # arc index -> the other centre it may have (x, y)
     dropped: list = field(default_factory=list)       # curves left out (a line with one end read)
     point_flags: dict = field(default_factory=dict)   # point id -> the byte after its header's `80 BF`
+    centre_of: dict = field(default_factory=dict)     # point id -> recorded count of curves centred there
     region: list = field(default_factory=list)        # (kind, curve id) the file's region names
     chain: list = field(default_factory=list)         # the point ids a chain record names, in order
     arcs: list = field(default_factory=list)          # (start id, end id, centre id)
     circles: list = field(default_factory=list)       # (centre id, radius m)
+    ellipses: list = field(default_factory=list)      # (centre id, major-axis endpoint id, minor radius m)
+    conics: list = field(default_factory=list)        # (start id, end id, apex id, rho)
+    handle_shift: int = 0                             # offset in point-handle numbering
     planes: list = field(default_factory=list)        # candidates: ((x, y, normal), translation, how)
     problems: list = field(default_factory=list)
     curve_of: dict = field(default_factory=dict)      # (line/arc, file curve id) -> SolidCraft curve id
@@ -340,8 +354,13 @@ class Feature:
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames
     thread: dict = field(default_factory=dict)  # a thread's diameter, pitch, length (mm)
     pattern: dict = field(default_factory=dict)  # a pattern's kind, counts, spacings (mm) or angle (deg)
+    sources: list = field(default_factory=list)  # features copied by a mirror or pattern
     rib: dict = field(default_factory=dict)  # a rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm)
     thin_mm: float | None = None  # a thin extrude's wall thickness
+    alt_thin_mm: float | None = None  # alternative sheet thickness from a body rule
+    k_factor: float | None = None  # sheet-metal bend K-factor
+    rips: list = field(default_factory=list)  # sketches defining a sheet conversion's rips
+    bends_unread: bool = False  # a sheet conversion's bend references were incomplete
     dome_mm: float | None = None  # a dome's height
     path: str | None = None       # a sweep's path sketch (its profile sketch is `profile`)
     scale: tuple | None = None    # a scale's factors (x, y, z)
@@ -355,6 +374,7 @@ class Feature:
     edge_lines: list = field(default_factory=list)  # for each edge, the line its two flat faces meet on (mm), from the face tags
     round_axes: list = field(default_factory=list)  # a fillet's (chamfer's) own faces in the part's solid, where all are cylinders (cones): [point, axis, radius], mm
     draft_deg: float | None = None   # a draft's angle
+    draft_faces: list = field(default_factory=list)  # faces after the neutral face in the record
     draft_selection: tuple | None = None  # side source id, side count, neutral source id
     move_selection: tuple = ()      # (source feature id, face number, is end) per selected face
     move_mm: float | None = None     # a move face's distance
@@ -375,7 +395,11 @@ def _name(b: bytes, r: archive.Record) -> str | None:
     if s + 5 >= len(b) or not b[s + 1] & 0x80 or b[s + 2:s + 5] != b"\xff\xfe\xff":
         return None
     n = b[s + 5]
-    return b[s + 6:s + 6 + 2 * n].decode("utf-16le", "replace") if n else None
+    if not n:
+        return None
+    name = b[s + 6:s + 6 + 2 * n].decode("utf-16le", "replace")
+    # External references store a path in the name field. It cannot name a feature.
+    return None if "/" in name or "\\" in name else name
 
 
 def _triads(b: bytes, start: int, end: int):
@@ -394,10 +418,9 @@ def _triads(b: bytes, start: int, end: int):
 def _depth_sides(b: bytes, recs: list, k: int, end: int) -> list:
     """The sides of a two-direction extrude, read from its length parameters: each record of
     feature-depth size keeps its depth twice - unsigned where _param_value reads it, and signed in
-    the band of bytes after it (ampoule's Extrusion2: D1 +0.01 and D2 -0.01 metres, its pins reach
-    y = +/-10 mm). Two distinct names whose signed echoes oppose are the both-ways signal: the file
+    the band of bytes after it. Two distinct names whose signed echoes oppose are the both-ways signal: the file
     stores one direction per record, with that direction's depth. Value equality is not the rule -
-    this part's two depths merely coincide (a thin extrude's D5 wall can equal its D1 depth, and a
+    equal depths can occur for unrelated parameters (a thin extrude's D5 wall can equal its D1 depth, and a
     sketch's own dimensions carry signed copies in the same band) - and the small integer sitting
     at the band's start is the record's own number, not a side marker. Returns [(name, sign, mm)];
     [] when the feature is one-directional or the echoes do not oppose."""
@@ -432,6 +455,41 @@ def _depth_sides(b: bytes, recs: list, k: int, end: int) -> list:
     if len({sg for sg, _ in sides.values()}) != 2:   # both directions must be present
         return []
     return [(nm, sg, mm) for nm, (sg, mm) in sides.items()]
+
+
+def _draft_faces(b: bytes, recs: list, k: int | None, end: int, tags: dict, fids: set, own: int) -> list:
+    """Read the neutral face and the faces after it, omitting nested references."""
+    if k is None:
+        return []
+    refs = {"moFaceRef_c", "moFromSktEntSurfIdRep_c", "moEndFaceSurfIdRep_c", "moFR_c"}
+    faces = []
+    for j in range(k + 1, len(recs)):
+        r = recs[j]
+        if r.offset >= end:
+            break
+        if r.cls != "moFaceRef_c" or recs[j - 1].cls in refs:
+            continue
+        m = _FACE_REF.search(b, r.offset, end)
+        if not m:
+            continue
+        tag = struct.unpack("<H", m[1])[0]
+        fid, value = struct.unpack("<I", m[3])[0], struct.unpack("<I", m[4])[0]
+        if fid in fids and fid != own:
+            faces.append(("end" if tags.get(tag) == "moEndFaceSurfIdRep_c" else "side", fid, value))
+    return faces
+
+
+def _finish_round(f, rad, sheet, dim_named):
+    """Classify a round only when its size and edge evidence are sufficient."""
+    if dim_named and not f.edges:
+        f.kind = "absorbed"
+        f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)"
+    elif rad is not None and 1e-7 < rad < 10 and f.edges:
+        f.radius_mm = rad * 1000
+    elif rad is not None and 1e-7 < rad < 10 and sheet and f.kind == "fillet":
+        f.kind, f.radius_mm = "sheetcorner", rad * 1000
+    else:
+        f.reason, f.kind = f"{f.kind}'s size or edges not read", "tbd"
 
 
 def _standalone_import(feats):
@@ -482,16 +540,20 @@ def read(sw) -> list[Feature] | None:
         start = archive.old_start_number(b, outside)
         if start is None:
             return None
-    recs = archive.records(b, start, outside, resync=True)
+    kw = sw.xml("swXmlContents/KeyWords") or ""
+    # Named feature types can identify a class even where its numeric tag has drifted.
+    record_types = {html.unescape(n): html.unescape(t) for n, t in
+                    re.findall(r'<Feature id="\d+" Name="([^"]*)" Type="([^"]*)"', kw)}
+    recs = archive.records(b, start, outside, resync=True, types=record_types)
     # LOOP PREVENTION: stop if no features are found after multiple passes
     _max_feature_iterations = 2000
     _feature_iteration = 0
     _max_recursion_depth = 1000
     _recursion_depth = 0
     # each sketch's current dimension names and shown values, from KeyWords (stale records aren't listed)
-    kw = sw.xml("swXmlContents/KeyWords") or ""
     kw_shown = _kw_sketch_dimensions(kw)
     kw_feature_types = {name: kind for _element, name, kind in _kw_features(kw) if kind}
+    kw_feature_names = {html.unescape(m.group(1)) for m in re.finditer(r'<Feature id="\d+" Name="([^"]*)"', kw)}
     kw_dims = {name: {nm for nm, _text in dims} for name, dims in kw_shown.items()}
     kw_sketches = {html.unescape(m.group(1)) for m in re.finditer(r'<Sketch id="\d+" Name="([^"]*)"', kw)}
     tags = _class_tags(recs)
@@ -505,8 +567,16 @@ def read(sw) -> list[Feature] | None:
             continue
         nm = _name(b, r)
         if nm:
+            # A dimension's object can carry a feature class after the count drifts.
+            # Keep dimension-shaped names only when KeyWords actually lists a feature of that name.
+            if kw and re.fullmatch(r"D\d+", nm) and nm not in kw_feature_names:
+                continue
             named.append((k, r, nm))
     named = _recover(b, named, kw)
+    # A sketch's feature id must not be mistaken for a named reference plane.
+    for _k, record, _nm in named:
+        if record.cls == SKETCH:
+            by_id.pop(_fid(b, record), None)
     # Shape-only plane recovery also sees sketch name tails. A sketch id cannot
     # identify a reference plane. Leave its own embedded rotation available.
     for _k, record, _nm in named:
@@ -515,7 +585,6 @@ def read(sw) -> list[Feature] | None:
     # handle tags the numbering doesn't give, learned sketch by sketch (seeded from the whole file)
     learned: dict = _handle_tags_file(b, tags, recs)
     local = None         # the local bodies (an import's own), read when an import needs them
-    flat_seen = False
     out: list[Feature] = []
     last_sketch = None
     unit: list = [None]  # the unit KeyWords shows lengths in (as mm), once a value has shown it
@@ -535,8 +604,7 @@ def read(sw) -> list[Feature] | None:
             # found by name (KeyWords), not by its record: the records nearby stand in for it
             import bisect
             k = max(0, bisect.bisect_right(rec_offsets, r.offset) - 1)
-        flat_ref = flat_seen and nm.startswith(("Bend-Lines", "Bounding-Box"))
-        if r.cls == SKETCH and not hole_3d and not flat_ref:
+        if r.cls == SKETCH and not hole_3d:
             sk = Sketch(nm, r.offset, end)
             sk.diameter_names = {name for name, text in kw_shown.get(nm, []) if "MOD-DIAM" in text.upper()}
             _read_sketch(b, tags, sk, r.offset, end, learned, old=old_file)
@@ -563,8 +631,29 @@ def read(sw) -> list[Feature] | None:
                 pl, how = _plane_inside(b, recs, r.offset, end, by_id, by_off)
                 for one in (pl if isinstance(pl, list) else [pl] if pl else []):
                     sk.add_plane(one, how)
+            # References to external components can precede a second plane frame.
+            m = n + 1
+            while m < len(named) and named[m][1].cls.startswith("moExt"):
+                m += 1
+            if m > n + 1:
+                hi = named[m][1].offset if m < len(named) else len(b)
+                for ref in _plane_refs(b, recs, end, hi):
+                    got = _plane_record(b, ref.offset, ref.new_class)
+                    if not got:
+                        continue
+                    t = next(_triads(b, got[1], got[1] + 200), None)
+                    if t is None or t + 96 > len(b):
+                        continue
+                    v = struct.unpack_from("<12d", b, t)
+                    rows = (v[0:3], v[3:6], v[6:9])
+                    cols = tuple(tuple(rows[j][i] for j in range(3)) for i in range(3))
+                    sk.add_plane((cols, v[9:12]), "plane reference after its outside references (its axes as columns)")
+                    sk.add_plane((rows, v[9:12]), "plane reference after its outside references")
             f = Feature("sketch", nm, r.offset, r.cls, sketch=sk)
-            last_sketch = f
+            if _is_flat_pattern_sketch(out):
+                f.kind, f.reason = "absorbed", "the flat pattern's sketch: no solid"
+            else:
+                last_sketch = f
             if not unit[0]:
                 unit[0] = _sketch_unit(kw, sk)
         elif r.cls in ("moBossThin_c", "moCutThin_c", "moExtruThin_c"):
@@ -578,10 +667,8 @@ def read(sw) -> list[Feature] | None:
             if not f.depth_mm or not f.thin_mm:
                 f.kind, f.reason = "tbd", "thin extrude's depth or thickness not read"
         elif r.cls in (BOSS, CUT, "moCut_c", "moBoss_c"):   # moCut_c: KeyWords lists it as <Cut>
-            # moBoss_c is an extrusion the record stream files under its own class rather than
-            # moExtrusion_c: ampoule.SLDPRT (a GitHub-issue part) carries its last feature as
-            # moBoss_c while KeyWords names the same record <Extrusion Name="Extrusion2"> with a
-            # D1 of 10, so it is decoded as the boss it is instead of being left unconverted.
+            # moBoss_c and moExtrusion_c both encode boss extrusions. KeyWords can
+            # supply the depth where the parameter record does not.
             f = Feature("boss" if r.cls in (BOSS, "moBoss_c") else "cut", nm, r.offset, r.cls,
                         depth_mm=None, profile=last_sketch.name if last_sketch else None)
             f.end_type = _end_type(b, recs, k, end)
@@ -673,6 +760,10 @@ def read(sw) -> list[Feature] | None:
             if rad is None:      # found by name: its radius is its parameter D1
                 j = b.find(b"\xff\xfe\xff\x02D\x001\x00", r.offset, end)
                 rad = _param_value(b, j) if j >= 0 else None
+            if rad is None and r.cls == FILLET:
+                d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
+                mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
+                rad = mm / 1000 if mm is not None else None
             groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset)
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
@@ -690,20 +781,35 @@ def read(sw) -> list[Feature] | None:
                     f.chamfer_mm2 = d2 * 1000
                 else:
                     f.chamfer_deg = 45.0
-            if rad and 1e-7 < rad < 10 and f.edges:
-                f.radius_mm = rad * 1000
-            else:
-                f.kind, f.reason = "tbd", f"{f.kind}'s size or edges not read"
+            listed = any(m[1] != "Dimension" for m in re.finditer(
+                r'<(\w+) [^>]*Name="%s"' % re.escape(html.escape(nm)), kw))
+            dim_named = bool(re.fullmatch(r"D\d+", nm)) and not listed
+            _finish_round(f, rad, any(x.kind == "sheetbase" for x in out), dim_named)
         elif r.cls == HOLE:
             # its placement sketch and profile sketch follow it; its sizes are named parameters
             # after them ("Hole Dia.", "C'Sink Angle" …)
             f = Feature("hole", nm, r.offset, r.cls)
             stop = next((x[1].offset for x in named[n + 1:] if x[1].cls not in (SKETCH, "mo3DProfileFeature_c")), len(b))
             f.hole = _hole_params(b, r.offset, stop)
+            for key, text in _hole_kw_sizes(kw, nm):
+                if key in f.hole:
+                    continue
+                if key.endswith("angle"):
+                    m = re.search(r"-?\d+(?:\.\d+)?", html.unescape(text))
+                    v = float(m[0]) if m else None
+                else:
+                    v = _kw_length(text, b, r.offset, stop, unit)
+                if v is not None and v > 0:
+                    f.hole[key] = round(v, 9)
             if "diameter" not in f.hole and _hole_from_name(nm):
                 f.hole["diameter"] = _hole_from_name(nm)
             if "diameter" not in f.hole:
                 f.kind, f.reason = "tbd", "hole's size not read"
+            if "langloch" in nm.lower() or "slot" in nm.lower():
+                slot = _slot_length(b[r.offset:stop])
+                if slot is not None:
+                    f.hole["slot_length"] = round(slot[0] * 1000, 9)
+                    f.hole["slot_after"] = [round(v * 1000, 9) for v in slot[1]]
         elif r.cls == "moShell_c":
             # a shell: KeyWords' D1 its thickness; the face it opens named like a mirror's
             f = Feature("shell", nm, r.offset, r.cls)
@@ -718,31 +824,15 @@ def read(sw) -> list[Feature] | None:
                     break
             if not f.thin_mm:
                 f.kind, f.reason = "tbd", "shell's thickness not read"
-        elif r.cls == "moTemplateSheetMetal_c":
-            f = Feature("sheetrule", nm, r.offset, r.cls)
-            m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
-            dims = re.findall(r'<Dimension Name="([^"]+)">([^<]*)</Dimension>', m.group(1)) if m else []
-            f.rule = _sheet_rule(dims, b, r.offset, end, unit)
-            if f.rule is None:
-                f.kind, f.reason = "tbd", "sheet-metal rule's thickness, bend radius or k-factor not read"
-        elif r.cls == "moSMBaseFlange_c":
-            f = Feature("sheetbase", nm, r.offset, r.cls)
-            m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
-            dims = re.findall(r'<Dimension Name="([^"]+)">([^<]*)</Dimension>', m.group(1)) if m else []
-            depth = next((html.unescape(v) for _, v in dims if re.search(r"\d", v) and "°" not in v), None)
-            f.depth_mm = _kw_length(depth, b, r.offset, end, unit)
-            if last_sketch and f.depth_mm:
-                f.profile = last_sketch.name
-            else:
-                f.kind, f.reason = "tbd", "base flange's sketch or depth not read"
-        elif r.cls == "moSketchBend_c" and any(x.kind == "sheetbase" for x in out):
-            f = Feature("absorbed", nm, r.offset, r.cls,
-                        reason="no bend line or angle in its record; the base flange's contour makes the bend")
-        elif r.cls in ("moTemplateFlatPattern_c", "moFlatPattern_c", "moSheetMetal_c", "moUiBend_c"):
-            flat_seen = True
-            f = Feature("absorbed", nm, r.offset, r.cls, reason=f"{r.cls}: the flat pattern, derived from the folded part; no solid")
-        elif flat_ref:
-            f = Feature("absorbed", nm, r.offset, r.cls, reason="the flat pattern's reference sketch; no solid")
+        elif r.cls in sheetread.CLASSES:
+            edge_end = sheetread.edge_stop(named, n, len(b)) if r.cls == "moEdgeFlange_c" else None
+            bend_groups = None
+            if r.cls == "moOneBend_c":
+                previous = next((x for x in reversed(out) if x.cls != r.cls), None)
+                if previous and previous.kind == "sheetconvert" and not previous.bends_unread:
+                    bend_groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, grouped=False)
+            f = sheetread.read(r.cls, nm, r.offset, end, b, unit, kw, out, last_sketch,
+                               tags=tags, edge_end=edge_end, bend_groups=bend_groups)
         elif r.cls in ("moDraft_c", "moMoveFace_c"):
             # D1 holds the draft angle or the move distance. The selection and
             # direction are read from the feature record below.
@@ -751,18 +841,44 @@ def read(sw) -> list[Feature] | None:
             m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
             dims = dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(1))) if m else {}
             if draft:
-                f.draft_deg = _kw_angle(dims.get("D1"), b, r.offset, end)
-            elif len(dims) == 1:
-                f.move_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
-            if not (f.draft_deg if draft else f.move_mm):
-                f.kind, f.reason = "tbd", ("draft's angle" if draft else "move face's distance") + " not read"
+                ang = None
+                for x in (recs[k + 1:] if k is not None else []):
+                    if x.offset >= end:
+                        break
+                    if x.cls == "moAngleParameter_c":
+                        ang = _param_value(b, _data_start(b, x))
+                        break
+                deg = math.degrees(ang) if ang is not None and 1e-6 < abs(ang) < 1.6 else None
+                if deg is None and (d1 := next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)) is not None:
+                    try:
+                        deg = float(d1.strip().rstrip("°"))
+                    except ValueError:
+                        deg = _kw_angle(d1, b, r.offset, end)
+                faces = _draft_faces(b, recs, k, end, tags, fids, _fid(b, r))
+                f.mirror_face = faces.pop(0) if faces else None
+                f.draft_faces = [v for i, v in enumerate(faces) if i == 0 or v != faces[i - 1]]
+                f.angle_deg = round(deg, 9) if deg is not None else 0.0
+                f.draft_deg = deg if deg else None
+                if not f.draft_deg or f.mirror_face is None or not f.draft_faces:
+                    f.kind, f.reason = "tbd", "draft's angle or faces not read"
+                elif len(f.draft_faces) > 1:
+                    f.kind, f.reason = "tbd", "draft of several faces not converted yet"
+            else:
+                if len(dims) == 1:
+                    f.move_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit) or None
+                if not f.move_mm:
+                    f.kind, f.reason = "tbd", "move face's distance not read"
         elif r.cls in ("moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c",
-                       "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"):
+                       "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c",
+                       "moInkMarkupView_c", "moExtensionLineIndicator_c"):
             # no solid: a cosmetic thread is an annotation, an axis, plane or point reference
             # geometry, an equations folder. Kept in the tree (TBD), not written, and doesn't
             # stop the part rebuilding
             f = Feature("absorbed", nm, r.offset, r.cls,
                         reason=f"{r.cls}: reference geometry or annotation, no solid; not converted yet")
+        elif r.cls in ("moExtFeature_c", "moExtFeatureList_c"):
+            f = Feature("absorbed", nm, r.offset, r.cls,
+                        reason=f"{r.cls}: references kept to the assembly the part was edited in, no solid")
         elif r.cls == "moCombineBodies_c":
             # the converter joins each boss into the body as it goes, so a combine that adds the
             # bodies is already done; KeyWords doesn't say which kind it is, and the rebuild's
@@ -791,8 +907,7 @@ def read(sw) -> list[Feature] | None:
                 f.kind, f.reason = "tbd", "scale's factors not read"
         elif r.cls == "moMoveCopyBody_c":
             # a body moved: its record keeps a rotation (9 doubles, rows), 8 bytes, then the
-            # translation (3 doubles, m). NIST FTC 10: identity, then (0.0625, 0, 0): its first
-            # boss, built at x -132.5..7.5 mm, lies at -70.9..70.9 in the saved solid
+            # translation (3 doubles, m).
             f = Feature("move", nm, r.offset, r.cls)
             mv = _body_move(b, r.offset, end)
             if mv is None:
@@ -897,10 +1012,8 @@ def read(sw) -> list[Feature] | None:
             f = Feature("tbd", nm, r.offset, r.cls,
                         reason="surface cut: its surface is only in the saved solid, not decoded from the record yet")
         elif r.cls == "moDeleteBody_c":
-            # a body delete: it goes with the surface cut it cleans up after, which isn't decoded
-            # from the record yet (see moSurfCut_c). Left TBD with it.
-            f = Feature("tbd", nm, r.offset, r.cls,
-                        reason="body delete: its body is chosen only against the saved solid, not decoded from the record yet")
+            # The rebuilt body set determines which bodies are deleted or kept.
+            f = Feature("deletebody", nm, r.offset, r.cls)
         elif r.cls in IMPORTED:
             # SolidWorks has no history for it either: it converts as SolidCraft's import of the
             # body, as it was imported (kept under the feature's name among the local bodies)
@@ -963,7 +1076,18 @@ def read(sw) -> list[Feature] | None:
     if first and not first.sketch.planes and (first.sketch.lines or first.sketch.arcs or first.sketch.circles):
         for fr in STANDARD_PLANES:
             first.sketch.add_plane((fr, (0.0, 0.0, 0.0)), "no plane reference: a standard plane tried")
+    for f in out:
+        if f.kind != "sketch":
+            continue
+        sk = f.sketch
+        for axes, offset, how in list(sk.planes):
+            if any(abs(c) > 1e-12 for c in offset):
+                origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
+                sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
+    sheetread.finalize(out)
     out = _place_holes(out)
+    from .patternread import read_pattern_records
+    read_pattern_records(b, recs, out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed
@@ -996,8 +1120,8 @@ def read(sw) -> list[Feature] | None:
                 if mode == "unsupported":
                     f.kind, f.reason = "tbd", "move face: direction reference is not decoded"
     for f in out:
-        if (f.kind == "draft" and not f.draft_selection) or (f.kind == "moveface" and not f.move_selection):
-            f.reason = f"{f.kind}: face selections are not decoded from the feature record yet"
+        if (f.kind == "draft" and not f.draft_selection and not f.draft_faces) or (f.kind == "moveface" and not f.move_selection):
+            f.reason = f"{f.kind}'s faces are only in the saved solid, not decoded from the record yet"
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
@@ -1047,7 +1171,7 @@ def _edge_lines(sw, feats) -> None:
     for f in rounds:
         # a fillet's own faces (kind 72): each a cylinder whose axis runs along the edge it rounds
         own = [s for (kind, fid, _l), v in sorted(tagged.items(), key=lambda kv: kv[0]) if kind == 72 and fid == f.fid for s in v]
-        # likewise a chamfer of round edges (a hole's rim, FTC 09): its own faces cones, each on
+        # likewise a chamfer of round edges (a hole's rim): its own faces cones, each on
         # the edge's axis, its point at the edge's radius
         if own and ((f.kind == "fillet" and all(nm == "CYLINDER" for nm, _fl in own)) or
                     (f.kind == "chamfer" and all(nm == "CONE" for nm, _fl in own))):
@@ -1223,7 +1347,11 @@ def _hole_params(b: bytes, s: int, e: int) -> dict:
     for m in re.finditer(rb"\xff\xfe\xff([\x04-\x30])", b[s:e]):
         j = s + m.start()
         name = b[j + 4:j + 4 + 2 * m.group(1)[0]].decode("utf-16le", "replace")
-        key = _HOLE_PARAMS.get(name)
+        plain = re.fullmatch(r"(\D+?)\d*(?: \((Oben|Unten)\))?", name)
+        if plain and plain[2] == "Unten":
+            continue
+        norm = plain[1].strip() if plain else name
+        key = _HOLE_PARAMS.get(name) or _HOLE_PARAMS.get(norm)
         if not key or key in out:
             continue
         v = _param_value(b, j)
@@ -1236,6 +1364,48 @@ def _hole_params(b: bytes, s: int, e: int) -> dict:
     if "diameter" not in out and major is not None:
         out["diameter"] = major
     return out
+
+
+def _hole_kw_sizes(kw: str, name: str) -> list:
+    """Read dimensions of the sketches explicitly named as a hole's children."""
+    head = next((m for m in re.finditer(r"<HoleWizard\b[^>]*>", kw)
+                 if (n := re.search(r'\bName="([^"]*)"', m[0])) and html.unescape(n[1]) == name), None)
+    kids = re.search(r'\bDissectableChildren="([^"]*)"', head[0]) if head else None
+    if not kids:
+        return []
+    out, seen = [], set()
+    for ident in (s.strip() for s in kids[1].split(",") if s.strip()):
+        prefix = r'<Sketch id="%s" ' % re.escape(ident)
+        if re.search(prefix + r"[^>]*?/>", kw):
+            continue
+        sk = re.search(prefix + r"[^>]*?>(.*?)</Sketch>", kw, re.S)
+        if not sk:
+            continue
+        for n, value in re.findall(r'<Dimension Name="([^"]+)">([^<]*)</Dimension>', sk[1]):
+            norm = re.fullmatch(r"(\D+?)\d*", n)
+            key = _HOLE_PARAMS.get(n) or _HOLE_PARAMS.get(norm[1].strip() if norm else n)
+            if key and key not in seen:
+                seen.add(key)
+                out.append((key, html.unescape(value)))
+    return out
+
+
+def _slot_length(b: bytes) -> tuple | None:
+    """Read a slot length only after the paired empty-string marker and count."""
+    mark = b"\xff\xfe\xff\0\xff\xfe\xff\0\x01\0\0\0"
+    at = b.find(mark)
+    while at >= 0 and at + len(mark) + 8 <= len(b):
+        s = at + len(mark)
+        length = struct.unpack_from("<d", b, s)[0]
+        if math.isfinite(length) and 1e-3 <= length < 10:
+            after = []
+            for i in range(s + 8, min(s + 208, len(b) - 7)):
+                v = struct.unpack_from("<d", b, i)[0]
+                if math.isfinite(v) and 1e-6 < abs(v) < 10:
+                    after.append(v)
+            return length, after
+        at = b.find(mark, at + 1)
+    return None
 
 
 def _place_holes(feats: list) -> list:
@@ -1262,14 +1432,13 @@ def _place_holes(feats: list) -> list:
         if len(after) > 1 and after[1].kind == "sketch":
             after[1].kind, after[1].reason = "absorbed", ""
     # a frame read as a rotation from a plane reference: its transpose too, as a later candidate
-    # (spring_base_tab: the Right plane comes out mirrored as read and right as transposed;
-    # symmetric sketches can't tell them apart, so the rebuild check chooses)
+    # A symmetric sketch can be ambiguous between the stored rotation and its transpose.
     for f in out:
         if f.kind != "sketch":
             continue
         _rotation_planes(f.sketch)
     # a sketch a second feature uses: SolidWorks records an empty copy, `Sketch3<3>`, for it; the
-    # feature uses the sketch itself (Flywheel: a boss and a cut from one sketch)
+    # feature uses the sketch itself
     names = {f.name: f for f in out if f.kind == "sketch"}
     for f in out:
         m = re.fullmatch(r"(.+)<\d+>", f.name)
@@ -1287,7 +1456,7 @@ def _place_holes(feats: list) -> list:
     # one whose sketch has no curves read has nothing to build from (SolidWorks can't extrude an
     # empty sketch, so its curves were missed): the feature is TBD, the sketch stays in the tree as
     # read, under its own name
-    empty = {f.name for f in out if f.kind == "sketch" and not (f.sketch.lines or f.sketch.arcs or f.sketch.circles or f.sketch.spatial_lines)}
+    empty = {f.name for f in out if f.kind == "sketch" and not (_sketch_curves(f.sketch) or f.sketch.spatial_lines)}
     for k, f in enumerate(out):
         if f.kind in ("boss", "cut") and f.profile in empty:
             if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "import") for x in out[:k]):
@@ -1306,19 +1475,31 @@ def _place_holes(feats: list) -> list:
     for f in out:
         if f.kind == "sketch" and f.name not in used and not f.sketch.planes:
             s = f.sketch
-            if not (s.points or s.lines or s.arcs or s.circles):
+            if not (s.points or _sketch_curves(s)):
                 # an empty sketch (SolidWorks keeps them): written empty, on the Front plane (with
                 # nothing in it, its plane changes nothing), so the tree keeps its names and order
                 s.add_plane((FRONT, (0.0, 0.0, 0.0)), "an empty sketch whose plane isn't read: kept for its place in the tree")
             else:
                 f.kind, f.reason = "absorbed", "sketch plane not read (no feature uses this sketch)"
+    _mark_unread_sketches(out)
     return _after_what_it_rounds(out)
+
+
+def _sketch_curves(sk) -> bool:
+    return bool(sk.lines or sk.arcs or sk.circles or sk.ellipses or sk.conics)
+
+
+def _mark_unread_sketches(out: list) -> None:
+    """A used sketch with points but no planar curves still needs its curves decoded."""
+    shaped = {f.profile for f in out if f.kind != "hole" and f.profile}
+    for f in out:
+        if f.kind == "sketch" and f.name in shaped and f.sketch.points and not _sketch_curves(f.sketch):
+            f.kind, f.reason = "tbd", "sketch curves not read"
 
 
 def _after_what_it_rounds(out: list) -> list:
     """Records come in the order features were made; a fillet or chamfer dragged up the tree
-    afterwards keeps its place in them but names the faces of features after it (Bucket's first
-    fillets). A feature can't round faces not made yet: it goes right after the latest feature
+    afterwards keeps its place in them but names the faces of features after it. A feature can't round faces not made yet: it goes right after the latest feature
     its edges name."""
     for f in [x for x in out if x.kind in ("fillet", "chamfer") and x.edges]:
         pos = {x.fid: i for i, x in enumerate(out) if x.fid is not None and x.kind != "sketch"}

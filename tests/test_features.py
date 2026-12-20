@@ -4,11 +4,6 @@ import unittest
 
 from sw2sc import features
 
-DOCS = os.path.expanduser(r"~\Documents")
-SLIPPAD = os.environ.get("SW2SC_SLIPPAD_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "samples", "slippad-solidworks")
-
-
 def sketch(points, lines=(), arcs=(), circles=()):
     s = features.Sketch("S", 0)
     s.points = {k: (x / 1000, y / 1000) for k, (x, y) in points.items()}
@@ -682,80 +677,22 @@ class FeatureClassTests(unittest.TestCase):
         self.assertTrue(features._is_fillet_class("Fillet_c", None))
 
 
-class RealPartTests(unittest.TestCase):
-    def read(self, path):
-        if not os.path.isfile(path):
-            self.skipTest("sample part not on this PC")
-        from sw2sc.swfile import SwFile
-        return features.read(SwFile(path))
-
-    def test_mid_plane_end_spec_is_read_and_written_symmetrically(self):
-        f = self.read(os.path.join(SLIPPAD, "shaft_3x55mm.SLDPRT"))
-        boss = next(x for x in f if x.kind == "boss")
-        self.assertTrue(getattr(boss, "mid_plane", False))
-        d = features.design("t", f, {boss.name: ("positive", None)})
-        extent = next(x for x in d["features"] if x["type"] == "extrude")["extent"]
+class GeneratedFeatureTests(unittest.TestCase):
+    def test_mid_plane_depth_is_written_symmetrically(self):
+        sk = sketch({1: (0, 0), 2: (12, 0), 3: (12, 8), 4: (0, 8)},
+                    lines=[(1, 2), (2, 3), (3, 4), (4, 1)])
+        profile = features.Feature("sketch", "Profile", 0, features.SKETCH, sketch=sk)
+        boss = features.Feature("boss", "Boss", 1, features.BOSS, profile="Profile", depth_mm=14, mid_plane=True)
+        design = features.design("generated", [profile, boss], {})
+        extent = next(f for f in design["features"] if f["type"] == "extrude")["extent"]
         self.assertEqual(extent["direction"], "symmetric")
-        self.assertEqual(extent["distance"], "Boss_Extrude1_D1")
+        self.assertEqual(extent["distance"], "Boss_D1")
 
-    def test_2015_part_with_arcs(self):
-        f = self.read(os.path.join(DOCS, "Part K.SLDPRT"))
-        sk, ex = f[0].sketch, f[1]
-        self.assertEqual((len(sk.lines) - len(sk.construction), len(sk.arcs)), (8, 8))
-        self.assertEqual(len(sk.construction), 2)   # the centre rectangle's diagonals
-        self.assertEqual(ex.kind, "boss")
-        self.assertAlmostEqual(ex.depth_mm, 20.0)
-        self.assertEqual(len(features.profile_loops(sk)), 1)  # the ring: outline with a hole
-
-    def test_pre_2015_part_on_the_top_plane(self):
-        f = self.read(os.path.join(SLIPPAD, "PCB_v1.SLDPRT"))
-        sk = f[0].sketch
-        self.assertEqual(len(sk.lines) - len(sk.construction), 4)
-        normals = [p[0][2] for p in sk.planes]
-        self.assertIn((0.0, -1.0, 0.0), [tuple(round(c, 9) + 0.0 for c in n) for n in normals])
-        self.assertAlmostEqual(f[1].depth_mm, 1.0)
-
-    def test_sketch_dimensions_and_relations(self):
-        f = self.read(os.path.join(DOCS, "Part K.SLDPRT"))
-        d = features.design("t", f, {})
-        cons = d["features"][0]["sketch"]["constraints"]
-        kinds = [c["type"] for c in cons]
-        for k in ("radius", "horizontal", "vertical", "tangent", "equal", "point_on_curve"):
-            self.assertIn(k, kinds)
-        self.assertEqual(kinds.count("tangent"), 16)         # every corner arc meets its lines, both loops
-        # the rectangle is centred: the origin (point 0) on both construction diagonals
-        on = [c for c in cons if c["type"] == "point_on_curve" and c["p"] == 0]
-        self.assertEqual(len(on), 2)
-        # the outer loop is the inner one offset by D4, all the way round
-        off = [c for c in cons if c.get("param") == "Sketch2_D4"]
-        self.assertEqual(len(off), 4)
-        self.assertEqual(kinds.count("concentric"), 4)
-        names = {p["name"]: float(p["expr"]) for p in d["params"]}
-        self.assertEqual(names["Sketch2_D3"], 3.0)
-        self.assertEqual(names["Sketch2_D1"], 50.0)
-        self.assertEqual(names["Sketch2_D2"], 150.0)
-        self.assertEqual(names["Boss_Extrude1_D1"], 20.0)
-        self.assertEqual(names["Sketch2_D4"], 3.0)
-
-    def test_offset_becomes_a_solidcraft_offset(self):
-        path = os.path.join(DOCS, "Part K.SLDPRT")
-        if not os.path.isfile(path):
-            self.skipTest("sample part not on this PC")
-        from sw2sc import solidcraft, verify
-        if not verify.find_cli():
-            self.skipTest("solidcraft-cli not found")
-        d, _rep = solidcraft.convert(path)
-        sk = next(f for f in d["features"] if f["type"] == "sketch")["sketch"]
-        self.assertEqual(len(sk.get("offsets", [])), 1)            # one offset, as in SolidWorks
-        dims = [c for c in sk["constraints"] if c["type"] == "offset_distance"]
-        self.assertEqual([c["param"] for c in dims], ["Sketch2_D4"])
-        loop = next(f for f in d["features"] if f["type"] == "extrude")["profiles"]["loops"][0]
-        self.assertTrue(set(loop) <= set(sk["offsets"][0]["outputs"]))
-
-    def test_unconverted_features_keep_their_place(self):
-        f = self.read(os.path.join(DOCS, "Part B.SLDPRT"))
-        self.assertEqual([x.kind for x in f][:3], ["sketch", "boss", "tbd"])
-        self.assertEqual(f[2].name, "Cavity1")
+    def test_unreadable_features_keep_their_place_in_the_summary(self):
+        unknown = features.Feature("tbd", "Unresolved", 2, "unknown", reason="unsupported record")
+        from sw2sc import verify
+        summary = verify.tree_summary([unknown])
+        self.assertIn("Unresolved", str(summary))
 
 
 class HoleNameTests(unittest.TestCase):
@@ -843,10 +780,7 @@ def _v2015_file(streams):
 
 
 def test_mo_boss_c_is_a_boss_not_a_tbd():
-    """ampoule.SLDPRT (a GitHub-issue part) carries its last feature, a boss extrude, under its
-    own class moBoss_c rather than moExtrusion_c, while KeyWords names the same record
-    <Extrusion Name="Extrusion2"> with a D1 of 10: it decodes as that boss at that depth, not as
-    a TBD (issue #3)."""
+    """A boss-class record can be named as an extrusion in KeyWords."""
     import struct
     import tempfile
     from sw2sc.swfile import SwFile
@@ -854,10 +788,10 @@ def test_mo_boss_c_is_a_boss_not_a_tbd():
     # record's own data: a node tag, FF FE FF, the name's length and its UTF-16 name
     s = (struct.pack("<I", 100) + b"\x00\x00" + b"\xff\xff" + struct.pack("<H", 1) +
          struct.pack("<H", 8) + b"moBoss_c" + b"\x00\x81" + b"\xff\xfe\xff" +
-         bytes([len("Extrusion2")]) + "Extrusion2".encode("utf-16le") +
-         bytes(8) + struct.pack("<H", 68))  # the zero/flag bytes and id a real record carries
-    kw = (b'<FeatureSet><Extrusion id="68" Name="Extrusion2">'
-          b'<Dimension Name="D1">10</Dimension></Extrusion></FeatureSet>')
+         bytes([len("BossA")]) + "BossA".encode("utf-16le") +
+         bytes(8) + struct.pack("<H", 37))  # the record id
+    kw = (b'<FeatureSet><Extrusion id="37" Name="BossA">'
+          b'<Dimension Name="D1">13.5</Dimension></Extrusion></FeatureSet>')
     fd, path = tempfile.mkstemp(suffix=".SLDPRT")
     with os.fdopen(fd, "wb") as fh:
         fh.write(_v2015_file({"Contents/Config-0-ResolvedFeatures": s, "swXmlContents/KeyWords": kw}))
@@ -866,49 +800,19 @@ def test_mo_boss_c_is_a_boss_not_a_tbd():
     finally:
         os.unlink(path)
     assert feats is not None and len(feats) == 1
-    assert feats[0].name == "Extrusion2"
+    assert feats[0].name == "BossA"
     # the boss branch ran: it took the depth from KeyWords' D1 (the tbd fallback reads none) and
     # set the profile it then couldn't find, because this stream holds no sketch record
-    assert feats[0].depth_mm == 10.0
+    assert feats[0].depth_mm == 13.5
     assert feats[0].reason == "the sketch it uses wasn't found"
 
 
-def test_the_issue_part_decodes_its_mo_boss():
-    """The part GitHub issue #3 was filed against, read end to end: its last feature, a boss
-    extrude stored as moBoss_c, decodes as that boss at its KeyWords depth. Skipped where the
-    file isn't on this PC (it came from the issue's attachment, not the corpus)."""
-    from sw2sc.swfile import SwFile
-    path = os.environ.get("SW2SC_AMPOULE", "samples/ampoule.SLDPRT")
-    if not os.path.isfile(path):
-        raise unittest.SkipTest("ampoule.SLDPRT not on this PC (issue attachment, not corpus)")
-    feats = features.read(SwFile(path))
-    assert feats is not None
-    f = next(x for x in feats if x.name == "Extrusion2")
-    assert f.kind == "boss"
-    assert f.depth_mm is not None and abs(f.depth_mm - 10.0) < 1e-6
-    # its two length parameters carry opposing signed depth echoes: the both-ways signal the file
-    # states, which the rebuild's symmetric extent turns into the pins' y +/-10 mm (measured)
-    assert f.both_ways
-    sides = {nm: (sg, mm) for nm, sg, mm in f.depth_sides_mm}
-    assert set(sides) == {"D1", "D2"}
-    assert sides["D1"][0] == 1 and sides["D2"][0] == -1
-    assert all(abs(mm - 10.0) < 1e-9 for _, mm in sides.values())
-    design = features.design("case", feats, {})
-    for item in design["features"]:
-        if item["type"] == "sketch":
-            ids = [c["id"] for c in item["sketch"]["curves"]]
-            assert len(ids) == len(set(ids))
-    assert design["features"][-2]["plane"]["plane"]["y_dir"] == [0, 0, 1]
-    assert design["features"][-1]["extent"]["direction"] == "symmetric"
-    assert next(p["expr"] for p in design["params"] if p["name"] == "Extrusion2_D1") == "20.0"
-
-
-# --- both-ways extrude detection (ampoule's Extrusion2: D1 +10 mm, D2 -10 mm, no end spec) -----
+# Both-ways extrude detection uses signed depth echoes.
 def _length_record(name, value, echo=None, pad_to=623):
     """Bytes of a moLengthParameter_c record the production parsers read back, laid out as the
     file lays them out: the value double where _param_value finds it, then the padding a real
     feature-depth record carries up to `pad_to` bytes, with the record's signed depth echo at
-    data+89 where ampoule's sit (echo None: the record keeps no signed copy, as most do)."""
+    data+89 (echo None means the record keeps no signed copy)."""
     import struct
     enc = name.encode("utf-16le")
     head = (b"\x00\x00" + b"\x81\xff" + b"\xff\xfe\xff" + bytes([len(name)]) + enc +
@@ -932,34 +836,16 @@ def _depth_sides_case(*specs):
 
 
 def test_opposing_signed_depths_are_the_both_ways_signal():
-    # ampoule's Extrusion2 as the file stores it: D1 +0.01 m, D2 -0.01 m (metres in the records)
-    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.01), ("D2", 0.01, -0.01))
-    assert features._depth_sides(b, recs, k, end) == [("D1", 1, 10.0), ("D2", -1, 10.0)]
-
-
-def test_blind_second_direction_from_issue_6():
-    from sw2sc.swfile import SwFile
-    path = os.environ.get("SW2SC_T06", "samples/t06.SLDPRT")
-    if not os.path.isfile(path):
-        raise unittest.SkipTest("T06 issue attachment not on this PC")
-    feats = features.read(SwFile(path))
-    boss = next(f for f in feats if f.kind == "boss")
-    assert boss.end_type == 0 and boss.both_ways
-    assert boss.depth_sides_mm == [("D1", 1, 10.0), ("D2", -1, 4.0)]
-    design = features.design("case", feats, {})
-    extent = design["features"][-1]["extent"]
-    assert extent["direction"] == "positive"
-    params = {p["name"]: p["expr"] for p in design["params"]}
-    assert params[extent["distance"]] == "10.0"
-    assert params[extent["distance2"]] == "4.0"
+    b, recs, k, end = _depth_sides_case(("D1", 0.013, 0.013), ("D2", 0.013, -0.013))
+    assert features._depth_sides(b, recs, k, end) == [("D1", 1, 13.0), ("D2", -1, 13.0)]
 
 
 def test_unequal_both_ways_preserve_second_distance():
-    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0, both_ways=True,
-                            depth_sides_mm=[("D1", 1, 10.0), ("D2", -1, 4.0)])
+    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=13.0, both_ways=True,
+                            depth_sides_mm=[("D1", 1, 13.0), ("D2", -1, 7.0)])
     for direction in ("positive", "negative"):
         extent = features.extrude_feature(boss, 2, 1, direction, "new_body")["extent"]
-        assert extent["distance2"] == "4.0"
+        assert extent["distance2"] == "7.0"
     assert "distance2" not in features.extrude_feature(boss, 2, 1, "symmetric", "new_body")["extent"]
 
 

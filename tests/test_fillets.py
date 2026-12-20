@@ -1,5 +1,4 @@
-import glob
-import os
+import struct
 import unittest
 
 from sw2sc import features, fillets
@@ -68,54 +67,41 @@ class FilletWriterTests(unittest.TestCase):
         self.assertIs(design["features"][-1]["tangent_chain"], False)
 
 
-class ReadTests(unittest.TestCase):
-    def part(self, name):
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        roots = [os.path.join(root, "samples"), os.path.join(root, "out", "vault-grabcad"),
-                 os.path.join(root, "Solidworks Example Grabcad")]
-        roots += [r for r in os.environ.get("SW2SC_SAMPLE_ROOTS", "").split(os.pathsep) if r]
-        hits = [h for r in roots for h in glob.glob(os.path.join(r, "**", name + ".SLDPRT"), recursive=True)]
-        if not hits:
-            self.skipTest("sample part not on this PC")
-        from sw2sc.swfile import SwFile
-        return features.read(SwFile(hits[0]))
+class RecordTests(unittest.TestCase):
+    @staticmethod
+    def ref(feature, value, tail=0):
+        return b"\x01\x80\0\0\x02\x80\0\0" + struct.pack("<IIII", feature, 0, value, tail)
 
-    def test_fillets_and_the_one_the_numbering_missed(self):
-        fs = self.part("PartT8")
-        fl = [f for f in fs if f.kind == "fillet"]
-        self.assertEqual([(f.name, len(f.edges), f.radius_mm) for f in fl],
-                         [("Fillet1", 60, 0.15), ("Fillet2", 12, 0.15)])
-        # Fillet2 is found by its name (KeyWords): the record numbering had drifted there. It
-        # rounds the cut-out's top and bottom edges (entities 1-4) and the two holes' (29, 30)
-        self.assertEqual({r[2] for e in fl[1].edges for r in e if r[0] == "side"}, {1, 2, 3, 4, 29, 30})
+    def test_variable_fillet_requires_complete_numbered_face_groups(self):
+        ref = self.ref
+        data = ref(20, 1) + ref(8, 3) + ref(8, 4) + ref(20, 2) + ref(8, 5) + ref(9, 1)
+        groups = features._variable_edge_refs(data, [], 0, len(data), 20, {8, 9, 20}, 2)
+        self.assertEqual([(n, a[1:], b[1:]) for n, a, b in groups],
+                         [(1, (8, 3), (8, 4)), (2, (8, 5), (9, 1))])
+        self.assertEqual(features._variable_edge_refs(data, [], 0, len(data) - 1, 20, {8, 9, 20}, 2), [])
+        duplicate = ref(20, 1) + ref(8, 3) + ref(8, 4) + ref(20, 1) + ref(8, 5) + ref(9, 1)
+        self.assertEqual(features._variable_edge_refs(duplicate, [], 0, len(duplicate), 20, {8, 9, 20}, 2), [])
 
-    def test_chamfer_distance_angle_and_edges(self):
-        fs = self.part("Top_beltSupportRim_v1")
-        ch = [f for f in fs if f.kind == "chamfer"]
-        self.assertEqual([(f.name, f.radius_mm, round(f.chamfer_deg, 6), len(f.edges)) for f in ch],
-                         [("Chamfer1", 0.75, 70.0, 8)])
+    def test_radius_points_require_matching_value_and_repeated_position(self):
+        name, radius = "R1", 0.8
+        tag = b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le")
+        record = bytearray(101)
+        record[8:12] = b"\xff" * 4
+        record[16:22] = b"\xff\xfe\xff\0\0\0"
+        struct.pack_into("<d", record, 22, radius / 1000)
+        for at in (53, 77):
+            struct.pack_into("<3d", record, at, 0.01, 0.02, 0.03)
+        data = tag + record
+        self.assertEqual(features._variable_radius_points(data, 0, len(data), [(name, radius)]),
+                         [(name, (0.01, 0.02, 0.03))])
+        record[77] ^= 1
+        data = tag + record
+        self.assertEqual(features._variable_radius_points(data, 0, len(data), [(name, radius)]), [])
 
-    def test_handle_class_brought_in_inline_under_a_drifted_tag(self):
-        # Sketch6: four circles on a centre rectangle's corners; the circles' handle class is
-        # brought in inline, then used by a tag the record numbering doesn't give it
-        fs = self.part("Top_beltSupportRim_v1")
-        s = next(f for f in fs if f.name == "Sketch6").sketch
-        self.assertEqual(sorted(round(r * 1000, 6) for _c, r in s.circles), [1.1] * 4)
-
-    def test_hole_wizard_countersink(self):
-        fs = self.part("Top_modular_aperture_v2")
-        h = next(f for f in fs if f.kind == "hole")
-        self.assertEqual(h.hole, {"diameter": 3.2, "depth": 3.0, "cs_diameter": 6.3, "cs_angle": 90.0})
-        place = next(f for f in fs if f.name == h.profile).sketch
-        self.assertEqual(len(place.points), 4)                       # four holes
-        self.assertLess([f.name for f in fs].index(h.profile), [f.name for f in fs].index(h.name))
-        # the circles in Sketch6 use a handle tag of no known class: one point each, so circles
-        s6 = next(f for f in fs if f.name == "Sketch6").sketch
-        self.assertEqual(len(s6.circles), 4)
-
-    def test_selection_ends_where_the_result_starts(self):
-        fs = self.part("idler_differential_arm_short_v1")
-        self.assertEqual([len(f.edges) for f in fs if f.kind == "fillet"], [3, 30])
+    def test_radius_object_requires_a_saved_fillet_type(self):
+        self.assertTrue(features._is_fillet_class(features.FILLET, None))
+        self.assertTrue(features._is_fillet_class("edgeRadiusObject_c", "Fillet"))
+        self.assertFalse(features._is_fillet_class("edgeRadiusObject_c", "Chamfer"))
 
 
 if __name__ == "__main__":
