@@ -20,6 +20,8 @@ Import feature in the part's component (see geometry.py).
 from __future__ import annotations
 
 import json
+import ntpath
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -59,32 +61,50 @@ class Report:
 
 
 class FileIndex:
-    """Finds referenced files by name near the opened file (stored paths are absolute
-    paths on the author's machine, so only the file name is used)."""
+    """Resolve saved paths within the indexed tree, preserving duplicate names."""
 
     def __init__(self, root_dir: str, limit: int = 20000):
+        self.root = os.path.abspath(root_dir)
         self.by_name: dict[str, list[str]] = {}
+        self.by_path: dict[str, str] = {}
         n = 0
-        for d, _dirs, files in os.walk(root_dir):
+        for d, _dirs, files in os.walk(self.root):
             for f in files:
                 if f.lower().endswith((".sldprt", ".sldasm")):
-                    self.by_name.setdefault(f.lower(), []).append(os.path.join(d, f))
+                    path = os.path.join(d, f)
+                    self.by_name.setdefault(f.lower(), []).append(path)
+                    self.by_path[os.path.normcase(os.path.abspath(path))] = path
                     n += 1
             if n > limit:
                 break
 
     def find(self, sw_path: str, near: str | None = None) -> str | None:
-        """The file with this name; when several folders hold one, the nearest to `near`."""
-        found = self.by_name.get(model.basename(sw_path).lower())
-        if not found:
+        """Try the saved relative path and path suffixes before an unambiguous name."""
+        if not sw_path:
             return None
-        if len(found) == 1 or not near:
-            return found[0]
-        near = os.path.abspath(near)
-
-        def closeness(p):
-            return len(os.path.commonpath([near, os.path.abspath(os.path.dirname(p))]))
-        return max(found, key=closeness)
+        if ntpath.isabs(sw_path):
+            direct = self.by_path.get(os.path.normcase(os.path.abspath(sw_path)))
+            if direct:
+                return direct
+        base = os.path.abspath(near or self.root)
+        saved = ntpath.normpath(sw_path)
+        base_saved = ntpath.normcase(ntpath.normpath(base)).rstrip("\\")
+        saved_normal = ntpath.normcase(saved)
+        candidates = []
+        if saved_normal.startswith(base_saved + "\\"):
+            candidates.append(saved[len(base_saved) + 1:].split("\\"))
+        _drive, tail = ntpath.splitdrive(saved)
+        parts = [p for p in tail.replace("/", "\\").split("\\") if p and p not in (".", "..")]
+        candidates.extend(parts[k:] for k in range(max(0, len(parts) - 1)))
+        for components in candidates:
+            if any(p in (".", "..") for p in components):
+                continue
+            key = os.path.normcase(os.path.abspath(os.path.join(base, *components)))
+            if key in self.by_path:
+                return self.by_path[key]
+        # A bare name elsewhere in the indexed tree is usable only if unique.
+        found = self.by_name.get(model.basename(sw_path).lower(), [])
+        return found[0] if len(found) == 1 else None
 
 
 def _text(v: str) -> str:
@@ -127,39 +147,27 @@ def _source_meta(doc: model.SwDocument | None, sw_path: str, config: str, rep: R
     return info
 
 
-def _matrix(t: list[float]) -> list[list[float]]:
-    """SolidWorks stores 4 groups of 4: the images of X, Y, Z and the translation (metres).
-    SolidCraft's Mat is the same layout (m[col][row]) in millimetres."""
-    if len(t) != 16:
+def _matrix(t: list[float]) -> list[list[float]] | None:
+    """Convert a rigid placement from metres to millimetres, or reject it."""
+    if not t:
         return [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]
-    m = [[float(t[4 * c + r]) for r in range(4)] for c in range(4)]
-    for c in range(3):
-        m[c][3] = 0.0
-    m[3] = [t[12] * 1000.0, t[13] * 1000.0, t[14] * 1000.0, 1.0]
-    return m
-
-
-def _is_placement(m) -> bool:
-    import math
-    ax = [m[i][:3] for i in range(3)]
+    if len(t) != 16 or not all(math.isfinite(v) for v in t) or any(abs(v) > 1e6 for v in t[12:15]):
+        return None
+    ax = [t[4 * c:4 * c + 3] for c in range(3)]
     dot = lambda a, b: sum(x * y for x, y in zip(a, b))
     cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    return (all(math.isfinite(v) for row in m for v in row)
-            and all(abs(dot(a, a) - 1) < 1e-6 for a in ax)
-            and abs(dot(ax[0], ax[1])) < 1e-6 and abs(dot(ax[0], ax[2])) < 1e-6 and abs(dot(ax[1], ax[2])) < 1e-6
-            and dot(cross(ax[0], ax[1]), ax[2]) > 0 and all(abs(v) <= 1e9 for v in m[3][:3]))
-
-
-def _orthonormalise(m):
-    """Re-orthonormalise a nearly-rigid rotation (stored values carry float noise)."""
-    import math
-    x, y = m[0][:3], m[1][:3]
-    n = lambda v: [c / (math.sqrt(sum(k * k for k in v)) or 1) for c in v]
-    x = n(x)
-    d = sum(a * b for a, b in zip(x, y))
-    y = n([b - d * a for a, b in zip(x, y)])
-    z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
-    return [x + [0.0], y + [0.0], z + [0.0], m[3]]
+    # Correct small numerical drift only. A reflection or scale cannot be represented
+    # by an occurrence rotation and must not be silently changed into one.
+    if (any(abs(dot(a, a) - 1.0) > 1e-4 for a in ax)
+            or any(abs(dot(ax[i], ax[j])) > 1e-4 for i, j in ((0, 1), (0, 2), (1, 2)))
+            or dot(cross(ax[0], ax[1]), ax[2]) <= 0):
+        return None
+    x = [v / math.sqrt(dot(ax[0], ax[0])) for v in ax[0]]
+    d = dot(x, ax[1])
+    y0 = [b - d * a for a, b in zip(x, ax[1])]
+    y = [v / math.sqrt(dot(y0, y0)) for v in y0]
+    z = cross(x, y)
+    return [x + [0.0], y + [0.0], z + [0.0], [v * 1000.0 for v in t[12:15]] + [1.0]]
 
 
 def convert(path: str, search_dir: str | None = None, with_geometry: bool = True,
@@ -176,15 +184,16 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         rep.warn(f"{top.name}: {w}")
     here = os.path.dirname(os.path.abspath(path))
     index = index or FileIndex(search_dir or here)
-    loaded: dict[str, model.SwDocument | None] = {}
+    loaded: dict[tuple[str, str], model.SwDocument | None] = {}
 
     def doc_for(sw_path: str) -> model.SwDocument | None:
-        key = model.basename(sw_path).lower()
+        found = index.find(sw_path, here)
+        key = (("path", os.path.normcase(os.path.abspath(found))) if found else
+               ("missing", ntpath.normcase(ntpath.normpath(sw_path))))
         if key not in loaded:
-            found = index.find(sw_path, here)
             loaded[key] = None
             if found is None:
-                rep.warn(f"referenced file not found next to the assembly: {model.basename(sw_path)} "
+                rep.warn(f"referenced file is missing or ambiguous: {model.basename(sw_path)} "
                          "(structure kept; its properties and feature tree are missing)")
             else:
                 try:
@@ -304,20 +313,18 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                 if r.model_ref not in tree.models:
                     rep.warn(f"{md.name}: instance {r.name}<{r.number}> points at a missing definition")
                     continue
-                child_comp = component_for(r.model_ref, comp_id)
                 m = _matrix(r.transform)
-                if not _is_placement(m):
-                    m = _orthonormalise(m)
-                    if not _is_placement(m):
-                        rep.warn(f"{md.name}: instance {r.name}<{r.number}> has a non-rigid transform; placed at origin")
-                        m = _matrix([])
+                if m is None:
+                    rep.warn(f"{md.name}: instance {r.name}<{r.number}> has a non-rigid or invalid transform; not placed")
+                    continue
+                child_comp = component_for(r.model_ref, comp_id)
                 oid = nid()
                 occ_count += 1
                 if occ_count > MAX_OCCURRENCES:
                     raise ValueError("too many occurrences")
                 design["occurrences"].append({
                     "id": oid, "component": child_comp, "parent": comp_id,
-                    "name": f"{r.name}:{r.number}", "transform": m, "grounded": True,
+                    "name": f"{r.name}:{r.number}", "transform": m, "grounded": comp_id == 0,
                 })
                 if r.suppressed:
                     rep.warn(f"{md.name}: {r.name}<{r.number}> is suppressed in SolidWorks; kept hidden")
@@ -396,6 +403,32 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
     design["next_id"] = next_id
     if feature_tree and with_geometry and top.tree is None and part_files:
         design = _feature_tree(design, top.path, top.name, rep)
+    if top.tree is not None and with_geometry:
+        from . import assembly_mates, assembly_patterns, mates, verify
+        from .assembly_eval import Evaluator
+        try:
+            sw = SwFile(path)
+            saved_mates = mates.read(sw)
+            keywords = sw.xml("swXmlContents/KeyWords")
+            if saved_mates or assembly_patterns.read_patterns(keywords):
+                cli = verify.find_cli()
+                if not cli:
+                    rep.warn("assembly patterns and mates kept as placements (solidcraft-cli not found to check them)")
+                else:
+                    ev = Evaluator(cli)
+                    try:
+                        patterns, left = assembly_patterns.add_patterns(keywords, saved_mates, design, ev)
+                        rep.stats["component_patterns"] = len(patterns)
+                        for name, why in left:
+                            rep.warn(f"{name}: component pattern kept as placements ({why})")
+                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev)
+                        rep.stats["assembly_joints"] = count
+                        for name, why in skipped:
+                            rep.warn(f"{name}: mate not converted ({why})")
+                    finally:
+                        ev.close()
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+            rep.warn(f"{top.name}: assembly patterns or mates not converted ({type(e).__name__}: {e})")
     return design, rep
 
 

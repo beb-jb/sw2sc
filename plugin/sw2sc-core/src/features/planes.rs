@@ -28,7 +28,13 @@ pub fn name(b: &[u8], r: &Record) -> Option<String> {
     if n == 0 {
         return None;
     }
-    Some(utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]))
+    let name = utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]);
+    // (an external reference's record holds the file it refers to where a feature holds its
+    // name: a path is never a feature's name)
+    if name.contains('\\') || name.contains('/') {
+        return None;
+    }
+    Some(name)
 }
 
 pub fn utf16(b: &[u8]) -> String {
@@ -132,7 +138,7 @@ pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
         let end = i + 4 + 2 * *b.get(i + 3).unwrap_or(&0) as usize;
         let ft = match triads(b, end, end + 700).next() {
             Some(t) => frame_at(b, t),
-            None => (FRONT, [0.0; 3]),
+            None => (FRONT, square_plane_origin(b, recs, r.offset).unwrap_or([0.0; 3])),
         };
         by_off.insert(r.offset, ft);
         if let Some(tail) = b.get(end..end + 10) {
@@ -140,6 +146,25 @@ pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
                 by_id.insert(u16_at(tail, 8) as u32, ft);
             }
         }
+    }
+    // Old streams can lose the class number for a plane. Its named record still
+    // carries the seven-zero tail, flag and feature id. Keep numbered records first.
+    let tag = [0xff, 0xfe, 0xff];
+    let mut at = find_in(b, &tag, 0, b.len());
+    while let Some(i) = at {
+        if i + 4 > b.len() { break; }
+        let tail = i + 4 + 2 * b[i + 3] as usize;
+        if tail - i <= 80 {
+            if let Some(bytes) = b.get(tail..tail + 10) {
+                if bytes[..7] == [0; 7] && matches!(bytes[7], 0x40 | 0xc0) {
+                    let id = u16_at(bytes, 8) as u32;
+                    by_id.entry(id).or_insert_with(|| {
+                        triads(b, tail, tail + 700).next().map_or((FRONT, [0.0; 3]), |t| frame_at(b, t))
+                    });
+                }
+            }
+        }
+        at = find_in(b, &tag, i + 3, b.len());
     }
     if by_id.is_empty() {
         by_id = standard_planes_by_name(b);
@@ -189,6 +214,34 @@ pub fn standard_planes_by_name(b: &[u8]) -> ById {
     ids.iter().zip(STANDARD_PLANES).map(|(&p, fr)| (p, (fr, [0.0; 3]))).collect()
 }
 
+/// Where a plane square to the model that stores no rotation lies: an offset plane parallel to
+/// Front keeps its place in the face data written inside its record (origin, then the normal along
+/// z), before the next plane reference. None when there is no such record or it isn't parallel.
+fn square_plane_origin(b: &[u8], recs: &[Record], off: usize) -> Option<V3> {
+    let r = recs
+        .iter()
+        .skip_while(|x| x.offset <= off)
+        .take_while(|x| x.offset < off + 1500 && (x.cls.starts_with("pre") || x.cls == "moFaceRefPlnData_c"))
+        .find(|x| x.cls == "moFaceRefPlnData_c");
+    let Some(r) = r else { return square_plane_by_shape(b, recs, off) };
+    let v: [f64; 6] = f64s(b, data_start(b, r));
+    let (origin, n) = ([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+    let parallel = n[0].abs() < 1e-9 && n[1].abs() < 1e-9 && (n[2].abs() - 1.0).abs() < 1e-9;
+    (parallel && origin.iter().all(|c| c.is_finite() && c.abs() < 100.0) && origin[2] != 0.0).then_some([0.0, 0.0, origin[2]])
+}
+
+/// `square_plane_origin` by the shape of that data, where the numbering drifts and its class isn't
+/// named: a place off the plane z = 0, then the normal exactly along z, before the next plane.
+fn square_plane_by_shape(b: &[u8], recs: &[Record], off: usize) -> Option<V3> {
+    let next = recs.iter().find(|x| x.offset > off && (x.cls == "moCompRefPlane_c" || x.cls == "moRefPlane_c")).map_or(b.len(), |x| x.offset);
+    let stop = (off + 600).min(next).min(b.len()).checked_sub(48)?;
+    (off..=stop).find_map(|k| {
+        let v: [f64; 6] = f64s(b, k);
+        let place = |c: f64| c == 0.0 || (1e-6..100.0).contains(&c.abs());
+        (v[3] == 0.0 && v[4] == 0.0 && v[5].abs() == 1.0 && v[2] != 0.0 && v[..3].iter().all(|c| place(*c))).then_some([0.0, 0.0, v[2]])
+    })
+}
+
 /// A face-plane record's data at s0: origin, the face's normal, a flag byte, then the sketch's
 /// x, y and z axes. The sketch faces out of the face: its normal is the face's, y = normal x x.
 pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
@@ -207,14 +260,59 @@ pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
     {
         return None;
     }
+    if dot(&x, &normal).abs() >= 1e-6 {
+        // The stored axes can describe a different orientation from the face normal.
+        // Project their directions onto the face to obtain valid sketch candidates.
+        if dot(&x, &z).abs() >= 1e-6 || dot(&y, &z).abs() >= 1e-6 {
+            return None;
+        }
+        let norm = dot(&normal, &normal).sqrt();
+        let n = normal.map(|c| c / norm);
+        let mut frames: Vec<Frame> = Vec::new();
+        for axis in [x, z, y] {
+            let d = dot(&axis, &n);
+            let projected = [axis[0] - d * n[0], axis[1] - d * n[1], axis[2] - d * n[2]];
+            let length = dot(&projected, &projected).sqrt();
+            if length < 0.5 {
+                continue;
+            }
+            let direction = projected.map(|c| c / length);
+            if frames.iter().any(|(frame, _)| dot(&direction, &frame[0]).abs() > 1.0 - 1e-6) {
+                continue;
+            }
+            for sign in [1.0, -1.0] {
+                let u = direction.map(|c| sign * c);
+                frames.push(([u, cross(&n, &u), n], origin));
+            }
+        }
+        return if frames.is_empty() { None } else { Some(Got::Many(frames)) };
+    }
     let n = normal;
+    if dot(&x, &n).abs() > 1e-6 {
+        // the axes written the other way round (the matrix's columns, not its rows; seen on
+        // sketches on a sheet metal flange at a slant): its rows are then the sketch's x, y and
+        // normal, and only that reading has an x in the face
+        let (tx, ty, tz) = ([x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]);
+        if dot(&tx, &n).abs() < 1e-6 && (dot(&tz, &n).abs() - 1.0).abs() < 1e-6 {
+            let a = ([tx, cross(&n, &tx), n], origin);
+            // which way it faces isn't settled by this reading: the sketch seen from the other
+            // side (x and the normal turned over) is tried too
+            let neg = |v: V3| [-v[0], -v[1], -v[2]];
+            let m = ([neg(tx), a.0[1], neg(n)], origin);
+            let mut c = vec![a, m];
+            if dot(&ty, &c[0].0[1]) < 0.0 {
+                c.push(([tx, ty, tz], origin));
+            }
+            return Some(Got::Many(c));
+        }
+        return None;
+    }
     let y2 = cross(&n, &x);
     let first = ([x, y2, n], origin);
     // the record's own axes: where its z points into the part its y is the other way from y2,
     // and some files' sketches are drawn in it: a second candidate, the rebuild check chooses
     if dot(&y, &y2) < 0.0 {
-        // and the first turned half round in its plane (NIST CTC 03's Sketch3 on a side face is
-        // drawn so: x the other way, its normal the face's)
+        // Also try the frame turned half a turn about the face normal.
         let turned = ([x.map(|c| -c), y2.map(|c| -c), n], origin);
         return Some(Got::Many(vec![first, ([x, y, cross(&x, &y)], origin), turned]));
     }
@@ -460,6 +558,14 @@ pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById,
 
 /// The plane of the sketch whose record is recs[k]: the plane reference written right before it.
 pub fn sketch_plane(b: &[u8], recs: &[Record], k: usize, by_id: &ById, by_off: &ByOff) -> (Option<Got>, String) {
+    // a sketch drawn in an assembly on a plane of another part: its reference names the
+    // component (`moContextUnitComponent_c`) where a plane's id would be, and the plane's frame
+    // follows the component's name and the plane's size, before the sketch
+    if k >= 2 && recs[k - 1].cls == "moContextUnitComponent_c" && recs[k - 2].cls == "moCompRefPlane_c" && recs[k].offset - recs[k - 2].offset < 1500 {
+        if let Some(t) = triads(b, recs[k - 2].offset, recs[k].offset).next() {
+            return (Some(Got::One(frame_at(b, t))), "plane of the part it was drawn on in the assembly".into());
+        }
+    }
     let Some(j) = ref_before(recs, k) else { return (None, "no plane reference before the sketch".into()) };
     let (got, how) = plane_from_ref(b, recs, recs[j].offset, recs[j].new_class, by_id, by_off);
     // the same reader, worded for a sketch
@@ -473,6 +579,53 @@ pub fn sketch_plane(b: &[u8], recs: &[Record], k: usize, by_id: &ById, by_off: &
 #[cfg(test)]
 mod tests {
     #[test]
+    fn face_frame_projects_stored_axes_onto_the_face() {
+        fn record(normal: [f64; 3], z: [f64; 3]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for c in [0.1, 0.2, 0.3].into_iter().chain(normal) {
+                b.extend(c.to_le_bytes());
+            }
+            b.push(1);
+            for c in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().chain(z) {
+                b.extend(c.to_le_bytes());
+            }
+            b
+        }
+        let z = [0.0, 0.0, 1.0];
+        let super::Got::Many(frames) = super::face_frame_at(&record([-1.0, 0.0, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], ([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [0.1, 0.2, 0.3]));
+        let t = 0.5_f64.sqrt();
+        let super::Got::Many(oblique) = super::face_frame_at(&record([t, t, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        for (axes, _) in frames.iter().chain(&oblique) {
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!(super::dot(&axes[a], &axes[b]).abs() < 1e-9);
+            }
+            for a in axes {
+                assert!((super::dot(a, a) - 1.0).abs() < 1e-9);
+            }
+        }
+        assert!(matches!(super::face_frame_at(&record([0.0, 0.0, 1.0], z), 0), Some(super::Got::One(_))));
+        assert!(super::face_frame_at(&record([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0).is_none());
+        assert!(super::face_frame_at(&record([f64::NAN, 0.0, 0.0], z), 0).is_none());
+    }
+
+    #[test]
+    fn recovers_a_named_plane_when_its_class_was_not_numbered() {
+        let mut b = vec![0xff, 0xfe, 0xff, 1, b'P', 0];
+        b.extend([0u8; 7]);
+        b.push(0x40);
+        b.extend(73u16.to_le_bytes());
+        let axes: [f64; 12] = [0.6, 0.8, 0.0, -0.8, 0.6, 0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3];
+        for x in axes { b.extend(x.to_le_bytes()); }
+        b.push(0);
+        let (ids, _) = super::plane_frames(&b, &[]);
+        assert_eq!(ids.get(&73), Some(&([[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]], [0.1, 0.2, 0.3])));
+    }
+
+    #[test]
     fn plane_record_flag_then_bare_minus_one() {
         let mut b = vec![0x16, 0x81, 0x83, 0x80, 0x02, 0x00];
         b.extend([0u8; 29]);
@@ -481,5 +634,21 @@ mod tests {
         b.extend([0xffu8; 4]);
         b.extend([0x00, 0x8d]);
         assert_eq!(super::plane_record(&b, 0, false), Some((0xFFFF_FFFF, b.len() - 2)));
+    }
+
+    use super::square_plane_by_shape;
+
+    #[test]
+    fn square_plane_height_by_shape() {
+        let put = |v: [f64; 6]| {
+            let mut b = vec![0u8; 333];
+            v.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            b.extend([0u8; 100]);
+            b
+        };
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.054, 0.0, 0.0, 1.0]), &[], 0), Some([0.0, 0.0, 0.054]));
+        // on the plane itself, or not parallel to it
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), &[], 0), None);
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.054, 0.0, 1.0, 0.0]), &[], 0), None);
     }
 }

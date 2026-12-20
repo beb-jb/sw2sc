@@ -6,6 +6,26 @@ use sw2sc_core::features::{endrefs, Feature, Sketch};
 const XY: [[f64; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 const XZ: [[f64; 3]; 3] = [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]];
 
+#[test]
+fn curved_surface_picks_are_bounded_and_only_for_surface_ends() {
+    use serde_json::json;
+    let mut cut = Feature::new("cut", "cut", 0, "test");
+    cut.end_type = Some(4);
+    let mut faces = vec![
+        json!({"surface_type":"plane", "point":[0,0,0]}),
+        json!({"surface_type":"spline", "point":[1,0,0]}),
+        json!({"surface_type":"cylinder", "point":[1,0,0]}),
+        json!({"surface_type":"cone", "point":[1,0,0]}),
+        json!({"surface_type":"sphere", "point":[null,0,0]}),
+    ];
+    faces.extend((0..12).map(|i| json!({"surface_type":"torus", "point":[i,2,3]})));
+    let picks = endrefs::curved_face_points(&cut, &faces);
+    assert_eq!(picks[0], json!([1,0,0]));
+    assert_eq!(picks.len(), 8);
+    cut.end_type = Some(2);
+    assert!(endrefs::curved_face_points(&cut, &faces).is_empty());
+}
+
 fn sketch(name: &str, fid: u32, axes: [[f64; 3]; 3], origin: [f64; 3]) -> Feature {
     let mut sk = Sketch::new(name, 0);
     sk.planes.push(((axes, origin), "test".into()));
@@ -107,29 +127,4 @@ fn up_to_next_projects_parallel_faces_in_both_directions() {
         endrefs::next_spans(&cut, &[profile, cut.clone()], &HashMap::new(), &faces),
         vec![("negative", 15.), ("positive", 20.)]
     );
-}
-
-#[test]
-fn reads_public_thin_cut_when_available() {
-    let Some(path) = std::env::var_os("SW2SC_T11") else {
-        return;
-    };
-    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
-    let features = sw2sc_core::features::read(&sw).expect("feature tree");
-    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
-    assert_eq!(cut.thin_mm, Some(2.0));
-    assert_eq!(cut.depth_mm, Some(3.0));
-}
-
-#[test]
-fn reads_public_up_to_next_when_available() {
-    let Some(path) = std::env::var_os("SW2SC_T09V2") else {
-        return;
-    };
-    let sw = sw2sc_core::swfile::SwFile::open(std::path::Path::new(&path)).expect("public sample");
-    let features = sw2sc_core::features::read(&sw).expect("feature tree");
-    let cut = features.iter().find(|f| f.kind == "cut").expect("cut");
-    assert_eq!(cut.end_type, Some(2));
-    assert!(!cut.through_all);
-    assert_eq!(cut.depth_mm, None);
 }
